@@ -815,3 +815,110 @@ export function summarizeSessionStats(sessionFile: string): SessionStats | null 
 
   return stats;
 }
+
+export interface SubagentUsageRecord {
+  kind: "subagent";
+  provider: string;
+  model: string;
+  usage: {
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+    totalTokens: number;
+    cost: {
+      input: number;
+      output: number;
+      cacheRead: number;
+      cacheWrite: number;
+      total: number;
+    };
+  };
+  note?: string;
+}
+
+/**
+ * Aggregate assistant turn usage from a slice of session entries (typically
+ * `getNewEntries(sessionFile, seededLines)` so resumed runs do not double-count
+ * earlier turns) into per-(provider, model) records suitable for Pi 1.8+'s
+ * `pi.appendUsage()`.
+ */
+export function collectUsageRecords(
+  entries: SessionEntry[],
+  note?: string,
+): SubagentUsageRecord[] {
+  let currentProvider = "";
+  let currentModel = "";
+  const byKey = new Map<string, SubagentUsageRecord>();
+
+  const num = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+
+  for (const entry of entries) {
+    if (entry.type === "model_change") {
+      const p = (entry as { provider?: unknown }).provider;
+      const m = (entry as { modelId?: unknown }).modelId;
+      if (typeof p === "string" && p) currentProvider = p;
+      if (typeof m === "string" && m) currentModel = m;
+      continue;
+    }
+    if (entry.type !== "message") continue;
+    const msg = (entry as MessageEntry).message as unknown as Record<string, unknown>;
+    if (msg.role !== "assistant") continue;
+
+    const provider = typeof msg.provider === "string" && msg.provider ? msg.provider : currentProvider;
+    const model = typeof msg.model === "string" && msg.model ? msg.model : currentModel;
+    if (provider) currentProvider = provider;
+    if (model) currentModel = model;
+
+    const usage = msg.usage as Record<string, unknown> | undefined;
+    if (!usage || typeof usage !== "object" || !model) continue;
+
+    const input = num(usage.input);
+    const output = num(usage.output);
+    const cacheRead = num(usage.cacheRead);
+    const cacheWrite = num(usage.cacheWrite);
+    const totalTokens = num(usage.totalTokens) || input + output + cacheRead + cacheWrite;
+    const costObj = (usage.cost && typeof usage.cost === "object"
+      ? usage.cost
+      : {}) as Record<string, unknown>;
+    const costInput = num(costObj.input);
+    const costOutput = num(costObj.output);
+    const costCacheRead = num(costObj.cacheRead);
+    const costCacheWrite = num(costObj.cacheWrite);
+    const costTotal = num(costObj.total);
+
+    if (totalTokens === 0 && costTotal === 0) continue;
+
+    const key = `${provider}\0${model}`;
+    let rec = byKey.get(key);
+    if (!rec) {
+      rec = {
+        kind: "subagent",
+        provider: provider || "unknown",
+        model,
+        usage: {
+          input: 0,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        ...(note ? { note } : {}),
+      };
+      byKey.set(key, rec);
+    }
+    rec.usage.input += input;
+    rec.usage.output += output;
+    rec.usage.cacheRead += cacheRead;
+    rec.usage.cacheWrite += cacheWrite;
+    rec.usage.totalTokens += totalTokens;
+    rec.usage.cost.input += costInput;
+    rec.usage.cost.output += costOutput;
+    rec.usage.cost.cacheRead += costCacheRead;
+    rec.usage.cost.cacheWrite += costCacheWrite;
+    rec.usage.cost.total += costTotal;
+  }
+
+  return [...byKey.values()];
+}

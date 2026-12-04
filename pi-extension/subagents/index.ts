@@ -52,6 +52,7 @@ import {
   resolveNameInRegistry,
   seedSubagentSessionFile,
   summarizeSessionStats,
+  collectUsageRecords,
   writeSubagentLoadout,
   type SessionStats,
   type SubagentLoadout,
@@ -3015,6 +3016,17 @@ async function watchSubagent(
 
     const stats = existsSync(sessionFile) ? summarizeSessionStats(sessionFile) : null;
     const subagentSessionId = existsSync(sessionFile) ? getSessionId(sessionFile) : null;
+
+    if (existsSync(sessionFile) && typeof latestPi?.appendUsage === "function") {
+      try {
+        const newEntries = getNewEntries(sessionFile, running.seededLines ?? 0);
+        for (const record of collectUsageRecords(newEntries, name)) {
+          latestPi.appendUsage(record);
+        }
+      } catch {
+        // Non-fatal: usage reporting must never break subagent result delivery.
+      }
+    }
 
 
     // An aborted run (the user pressed Esc in the pane) settles at idle with a
