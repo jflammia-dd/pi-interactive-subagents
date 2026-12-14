@@ -1267,13 +1267,14 @@ export interface PollResult {
 /**
  * Interpret an `.exit` sidecar payload (written by the error path in
  * subagent-done.ts). Centralized so both the fast and slow paths in
- * pollForExit decode the payload the same way. Clean completions write no
+ * pollForExit decode the payload the same way — and by the rex backend's
+ * pollForExit too. Clean completions write no
  * sidecar and are detected via the terminal sentinel instead.
  *
  * Note: ask_question does NOT write a `.exit` sidecar — it keeps the session
  * open and signals the parent via a separate `.ask` file (see deliverPendingQuestion).
  */
-function interpretExitSidecar(data: any): PollResult {
+export function interpretExitSidecar(data: any): PollResult {
   if (data?.type === "error") {
     const errorMessage =
       typeof data.errorMessage === "string" && data.errorMessage.trim() !== ""

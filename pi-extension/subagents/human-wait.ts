@@ -28,6 +28,18 @@ function processAlive(pid: number): boolean {
   catch (error: any) { return error?.code === "EPERM"; }
 }
 
+/** A valid pane id on either host: herdr's `w1:p2` or rex's
+ * `block:01a27513-41b1-7ad1-af5f-6262e381cb3b`. */
+export function isValidMuxPaneId(pane: string): boolean {
+  return /^(?:w[A-Za-z0-9]+:p[A-Za-z0-9]+|block:[a-f0-9][a-f0-9-]{7,})$/i.test(pane);
+}
+
+/** The host-session id this process belongs to, matching mux.ts's
+ * muxSessionId(): herdr's HERDR_SESSION or rex's REX_SERVER socket path. */
+function currentMuxSession(): string {
+  return process.env.HERDR_SESSION ?? process.env.REX_SERVER ?? "";
+}
+
 function cleanDeadWriterTemps(activityFile: string): void {
   try {
     const dir = dirname(activityFile);
@@ -58,9 +70,9 @@ export function readHumanWait(
         !Number.isFinite(value.startedAt) || value.startedAt <= 0 ||
         (startedAt !== undefined && value.startedAt !== startedAt) ||
         !Number.isSafeInteger(value.pid) || value.pid <= 0 ||
-        typeof value.pane !== "string" || !/^w[A-Za-z0-9]+:p[A-Za-z0-9]+$/.test(value.pane) ||
+        typeof value.pane !== "string" || !isValidMuxPaneId(value.pane) ||
         typeof value.name !== "string" || !/^[a-z][a-z0-9_-]{0,31}$/.test(value.name) ||
-        value.herdrSession !== (process.env.HERDR_SESSION ?? "") ||
+        value.herdrSession !== currentMuxSession() ||
         !Number.isSafeInteger(value.count) || value.count < 0 || value.count > MAX_DEPTH ||
         !Number.isFinite(value.updatedAt) || value.updatedAt < value.startedAt ||
         value.updatedAt > now + HEARTBEAT_MS) return null;
@@ -94,9 +106,9 @@ export function readHumanWaitOwner(activityFile: string, id: string): HumanWaitO
     const owner = JSON.parse(readRegularFile(`${activityFile}.owner`, 4096));
     if (owner?.version !== 1 || owner.runningChildId !== id || !/^[a-z0-9_-]{1,64}$/i.test(id) ||
         !Number.isFinite(owner.startedAt) || owner.startedAt <= 0 ||
-        typeof owner.pane !== "string" || !/^w[A-Za-z0-9]+:p[A-Za-z0-9]+$/.test(owner.pane) ||
+        typeof owner.pane !== "string" || !isValidMuxPaneId(owner.pane) ||
         typeof owner.name !== "string" || !/^[a-z][a-z0-9_-]{0,31}$/.test(owner.name) ||
-        owner.herdrSession !== (process.env.HERDR_SESSION ?? "")) return null;
+        owner.herdrSession !== currentMuxSession()) return null;
     return owner;
   } catch { return null; }
 }
@@ -161,16 +173,20 @@ export function registerHumanWait(pi: ExtensionAPI): void {
     teardown();
     const env = process.env;
     const startedAt = Number(env.PI_SUBAGENT_START_TIME);
-    if (ctx.mode !== "tui" || env.HERDR_ENV !== "1" ||
+    // Hosted under either multiplexer: the launcher always sets
+    // PI_SUBAGENT_SURFACE (herdr and rex alike); HERDR_PANE_ID covers
+    // children launched before that var existed.
+    const pane = env.PI_SUBAGENT_SURFACE ?? env.HERDR_PANE_ID;
+    if (ctx.mode !== "tui" ||
         !env.PI_SUBAGENT_ID || !env.PI_SUBAGENT_ACTIVITY_FILE ||
-        !env.HERDR_PANE_ID || !env.PI_SUBAGENT_NAME ||
+        !pane || !env.PI_SUBAGENT_NAME ||
         !Number.isFinite(startedAt) || startedAt <= 0) return;
     activityFile = env.PI_SUBAGENT_ACTIVITY_FILE;
     cleanDeadWriterTemps(activityFile);
     state = {
       version: 1, runningChildId: env.PI_SUBAGENT_ID, startedAt,
-      pid: process.pid, pane: env.HERDR_PANE_ID, name: env.PI_SUBAGENT_NAME,
-      herdrSession: env.HERDR_SESSION ?? "", count: 0, updatedAt: Date.now(),
+      pid: process.pid, pane, name: env.PI_SUBAGENT_NAME,
+      herdrSession: env.PI_SUBAGENT_MUX_SESSION ?? env.HERDR_SESSION ?? "", count: 0, updatedAt: Date.now(),
     };
     publish();
     unsubscribe = [

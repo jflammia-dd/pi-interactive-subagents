@@ -16,6 +16,12 @@
  * turns top-level spawn tests into child-agent tests. They are removed here so
  * the suite behaves the same in a subagent pane as in a plain shell. Tests that
  * need one of them set it explicitly.
+ *
+ * The same rule covers the multiplexer host variables (HERDR_*, REX_*): a
+ * suite run inside herdr or a rex block inherits that host's identity, which
+ * flips the mux dispatcher and the human-wait session compare. They are
+ * removed here so the suite behaves the same inside any host as in a plain
+ * shell. Tests that need one of them set it explicitly.
  */
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -23,6 +29,8 @@ import { tmpdir } from "node:os";
 
 for (const name of Object.keys(process.env)) {
   if (name.startsWith("PI_SUBAGENT_")) delete process.env[name];
+  if (name.startsWith("HERDR_")) delete process.env[name];
+  if (name.startsWith("REX_")) delete process.env[name];
 }
 
 const agentDir = mkdtempSync(join(tmpdir(), "pi-subagents-agent-dir-"));

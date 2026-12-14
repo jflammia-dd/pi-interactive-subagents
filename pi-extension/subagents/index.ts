@@ -36,9 +36,12 @@ import {
   settleAgentStateInBackground,
   cancelBackgroundAgentStates,
   canonicalSubagentName,
+  muxHostKind,
+  muxPaneId,
+  muxSessionId,
   type SurfacePlacement,
   type AgentReportState,
-} from "./herdr.ts";
+} from "./mux.ts";
 
 import {
   countSessionEntryLines,
@@ -841,10 +844,10 @@ function muxUnavailableResult() {
     content: [
       {
         type: "text" as const,
-        text: `Subagents require herdr. ${muxSetupHint()}`,
+        text: `Subagents require a multiplexer (herdr or rex). ${muxSetupHint()}`,
       },
     ],
-    details: { error: "herdr not available" },
+    details: { error: "mux not available" },
   };
 }
 
@@ -1470,7 +1473,7 @@ const STALE_WAIT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 function syncHerdrAgentState(running: RunningSubagent, observedAt: number, deferExpiry = false, background = false): void {
   const snapshot = classifyStatus(running.statusState, observedAt);
-  const wait = process.env.HERDR_ENV === "1" && running.activityFile &&
+  const wait = muxHostKind() !== null && running.activityFile &&
     running.activity?.phase !== "done" && !existsSync(`${running.sessionFile}.exit`)
     ? readHumanWait(running.activityFile, running.id, running.startTime, observedAt, { deferExpiry })
     : null;
@@ -1498,7 +1501,7 @@ function syncHerdrAgentState(running: RunningSubagent, observedAt: number, defer
  * covers watcher timeouts and disabled widgets while a child is still alive.
  */
 function startHumanWaitRefresh(ctx: ExtensionContext): (() => void) | undefined {
-  if (process.env.HERDR_ENV !== "1" || !ctx.sessionManager?.getSessionDir ||
+  if (muxHostKind() !== "herdr" || !ctx.sessionManager?.getSessionDir ||
       !ctx.sessionManager?.getSessionId) return;
   const dir = join(getArtifactDir(ctx.sessionManager.getSessionDir(), ctx.sessionManager.getSessionId()), "subagent-activity");
   const recovered = new Map<string, {
@@ -1514,7 +1517,7 @@ function startHumanWaitRefresh(ctx: ExtensionContext): (() => void) | undefined 
       if (runningSubagents.has(id) || !lstatSync(dirname(activityFile)).isDirectory() ||
           !lstatSync(dirname(dirname(activityFile))).isDirectory()) return;
       const owner = readHumanWaitOwner(activityFile, id);
-      if (!owner || owner.pane === process.env.HERDR_PANE_ID) return;
+      if (!owner || owner.pane === muxPaneId()) return;
       const wait = readHumanWait(activityFile, id, owner.startedAt, now, { allowDead: true, deferExpiry });
       if (!wait || owner.pane !== wait.pane || owner.name !== wait.name ||
           (wait.alive && !wait.expired && wait.count > 0)) return;
@@ -1630,7 +1633,7 @@ function startHumanWaitRefresh(ctx: ExtensionContext): (() => void) | undefined 
       if (!owner) continue;
       const wait = readHumanWait(activityFile, id, owner.startedAt, now, { deferExpiry });
       if (!wait || wait.pane !== owner.pane || wait.name !== owner.name ||
-          wait.pane === process.env.HERDR_PANE_ID ||
+          wait.pane === muxPaneId() ||
           (wait.expired && !recovered.has(file))) continue;
       const activity = readSubagentActivityFile(activityFile, id);
       if (activity.ok && activity.activity.phase === "done") continue;
@@ -2045,7 +2048,7 @@ function registryEntryFor(running: {
     sessionFile: running.sessionFile,
     sessionId: getSessionId(running.sessionFile),
     surface: running.surface,
-    herdrSession: process.env.HERDR_SESSION,
+    herdrSession: muxSessionId(),
   };
 }
 
@@ -2074,7 +2077,7 @@ function childFinalMessage(running: {
 function resumeBlockedByLiveRun(
   entry: { surface?: string; herdrSession?: string },
   isBusy: (surface: string) => boolean = paneBusy,
-  currentHerdrSession: string | undefined = process.env.HERDR_SESSION,
+  currentHerdrSession: string | undefined = muxSessionId(),
 ): boolean {
   if (!entry.surface) return false;
   // Pane ids are per-herdr-session and restart at w1, so an id recorded under
@@ -2289,9 +2292,9 @@ async function launchSubagentInner(
 
   const activityFile = getSubagentActivityFile(artifactDir, id);
   mkdirSync(dirname(activityFile), { recursive: true });
-  if (process.env.HERDR_ENV === "1" && agentDefs?.cli !== "claude") {
+  if (muxHostKind() !== null && agentDefs?.cli !== "claude") {
     writeHumanWaitOwner(activityFile, { version: 1, runningChildId: id, startedAt: startTime,
-      pane: surface, name: params.name, herdrSession: process.env.HERDR_SESSION ?? "" });
+      pane: surface, name: params.name, herdrSession: muxSessionId() });
   }
   const { inheritsConversationContext } = launchBehavior;
 
@@ -2461,6 +2464,7 @@ async function launchSubagentInner(
   envParts.push(`PI_SUBAGENT_START_TIME=${shellEscape(String(startTime))}`);
   envParts.push(`PI_SUBAGENT_ACTIVITY_FILE=${shellEscape(activityFile)}`);
   envParts.push(`PI_SUBAGENT_SURFACE=${shellEscape(surface)}`);
+  envParts.push(`PI_SUBAGENT_MUX_SESSION=${shellEscape(muxSessionId())}`);
   const envPrefix = envParts.join(" ") + " ";
 
   // Pass task and skill prompts to the sub-agent.
@@ -3697,9 +3701,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         const artifactDir = getArtifactDir(ctx.sessionManager.getSessionDir(), sessionId);
         const activityFile = getSubagentActivityFile(artifactDir, id);
         mkdirSync(dirname(activityFile), { recursive: true });
-        if (process.env.HERDR_ENV === "1") {
+        if (muxHostKind() !== null) {
           writeHumanWaitOwner(activityFile, { version: 1, runningChildId: id, startedAt: startTime,
-            pane: surface, name, herdrSession: process.env.HERDR_SESSION ?? "" });
+            pane: surface, name, herdrSession: muxSessionId() });
         }
 
         // Replay the model, identity, and default-deny tool/extension sandbox.
@@ -3810,7 +3814,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           // for display, and persisting that would stick in the registry.
           sessionId: entry.sessionId ?? getSessionId(sessionPath),
           surface,
-          herdrSession: process.env.HERDR_SESSION,
+          herdrSession: muxSessionId(),
         });
         startWidgetRefresh();
         startStatusRefresh(pi);

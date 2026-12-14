@@ -5674,8 +5674,15 @@ describe("child human wait reporting", () => {
     ].join("\n"), { mode: 0o755 });
     setEnv("PATH", `${bin}:${process.env.PATH}`);
     setEnv("HERDR_ENV", inHerdr ? "1" : "0");
-    setEnv("HERDR_PANE_ID", pane);
-    setEnv("PI_SUBAGENT_SURFACE", pane);
+    // An empty pane id is falsy: outside a multiplexer the child has no pane
+    // identity at all, so nothing registers (the launcher only sets these
+    // when it created a surface, on either host).
+    setEnv("HERDR_PANE_ID", inHerdr ? pane : "");
+    setEnv("PI_SUBAGENT_SURFACE", inHerdr ? pane : "");
+    // The launcher propagates the host session id to the child; without it
+    // the child falls back to HERDR_SESSION, which is what the parent's
+    // compare uses under herdr.
+    setEnv("PI_SUBAGENT_MUX_SESSION", process.env.HERDR_SESSION ?? "");
     setEnv("PI_SUBAGENT_ID", "child");
     setEnv("PI_SUBAGENT_NAME", "child");
     setEnv("PI_SUBAGENT_START_TIME", String(startTime));
