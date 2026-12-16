@@ -39,6 +39,7 @@ import {
   muxHostKind,
   muxPaneId,
   muxSessionId,
+  type SurfaceCloseResult,
   type SurfacePlacement,
   type AgentReportState,
 } from "./mux.ts";
@@ -48,6 +49,7 @@ import {
   findLastAssistantMessage,
   getNewEntries,
   getSessionId,
+  markRegistryKeepOpen,
   readNameRegistry,
   readSubagentLoadout,
   registerName,
@@ -81,6 +83,7 @@ import {
   type SubagentActivityState,
 } from "./activity.ts";
 import { createWorktree, finishWorktree, isGitRepo, worktreeNote } from "./worktree.ts";
+import { schedulePaneSweep } from "./pane-sweep.ts";
 import { extractStructuredOutput } from "./output-schema.ts";
 import { HUMAN_WAIT_LEASE_MS, readHumanWait, readHumanWaitOwner, writeHumanWaitOwner } from "./human-wait.ts";
 import { SEARCH_ROOTS_ENV, computeSearchRoots, decodeSearchRoots, encodeSearchRoots, narrowToInherited, resumeSearchRoots } from "./search-bounds.ts";
@@ -1048,6 +1051,8 @@ interface SubagentResult {
   worktreeBranch?: string;
   /** The sentence telling the orchestrator model where that work is. */
   worktreeNote?: string;
+  /** Why the run's pane could not be confirmed closed (rex), if it was not. */
+  paneCloseError?: string;
 }
 
 /**
@@ -1116,6 +1121,68 @@ const runningSubagents = new Map<string, RunningSubagent>();
 // modules share. (subagent-done.ts reads it; if absent it assumes zero.)
 const RUNNING_CHILDREN_COUNT_KEY = Symbol.for("pi-subagents/running-children-count");
 (globalThis as any)[RUNNING_CHILDREN_COUNT_KEY] = () => runningSubagents.size;
+
+/**
+ * Run id of the last run this process finished on each surface, so the pane
+ * sweep can match that run's exit sentinel when the run left no session file
+ * (a Claude run). Bounded: the oldest entry is dropped past the cap.
+ */
+const finishedRunIds = new Map<string, string>();
+const FINISHED_RUN_IDS_CAP = 256;
+
+/** Drop a finished run from runningSubagents and remember its surface. */
+function retireRun(running: { id: string; surface: string }): void {
+  runningSubagents.delete(running.id);
+  finishedRunIds.delete(running.surface);
+  finishedRunIds.set(running.surface, running.id);
+  while (finishedRunIds.size > FINISHED_RUN_IDS_CAP) {
+    const oldest = finishedRunIds.keys().next().value;
+    if (oldest === undefined) break;
+    finishedRunIds.delete(oldest);
+  }
+}
+
+/**
+ * Re-point a spawner session's registry name at a relaunched run's pane, as
+ * resume does. Left on the closed pane, the registry would hide the retry
+ * run from the resume liveness guard and from the pane sweep.
+ */
+function repointRegistryToRun(
+  ctx: { sessionManager: { getSessionDir(): string; getSessionId(): string } },
+  running: { name: string; sessionFile: string; surface: string },
+): void {
+  try {
+    registerName(
+      getArtifactDir(ctx.sessionManager.getSessionDir(), ctx.sessionManager.getSessionId()),
+      running.name,
+      registryEntryFor(running),
+    );
+  } catch {}
+}
+
+/** The record-able failure of a pane close, or {} when it closed. */
+function paneCloseFields(result: SurfaceCloseResult | null | undefined): { paneCloseError?: string } {
+  return result && !result.closed
+    ? { paneCloseError: `pane ${result.surface} left open: ${result.error ?? "close not confirmed"}` }
+    : {};
+}
+
+/**
+ * Queue the backstop pane sweep for one spawner session's registry. Runs
+ * excluded by `running` (default: the live runningSubagents) are never
+ * touched. Fire-and-forget: the sweep logs its own outcome and never rejects.
+ */
+function sweepPanesFor(artifactDir: string | undefined, running?: Set<string>): Promise<unknown> {
+  if (!artifactDir) return Promise.resolve();
+  return schedulePaneSweep({
+    artifactDir,
+    isRunningSurface: (surface) =>
+      running
+        ? running.has(surface)
+        : Array.from(runningSubagents.values()).some((r) => r.surface === surface),
+    lastRunIdFor: (surface) => finishedRunIds.get(surface),
+  });
+}
 
 // ── Widget management ──
 
@@ -2109,6 +2176,9 @@ export const __test__ = {
   resumeBlockedByLiveRun,
   launchSubagent,
   watchSubagent,
+  watchSubagentResults,
+  repointRegistryToRun,
+  finishedRunIds,
   parseAgentDefinition,
   parseOptionalBoolean,
   resolvePiSummary,
@@ -2192,7 +2262,7 @@ async function launchSubagent(
     // the completion path, so nothing is left holding the checkout.
     for (const surface of created.surfaces) {
       try {
-        closeSurface(surface);
+        await closeSurface(surface);
       } catch {}
     }
     for (const path of created.worktrees) finishWorktree(path);
@@ -2855,10 +2925,16 @@ async function watchSubagentResults(
   signal: AbortSignal,
   deliver: (result: SubagentResult) => void,
   retry?: { ctx: SubagentSpawnCtx; params: Static<typeof SubagentParams>; retryCount: number },
+  artifactDir?: string,
 ): Promise<void> {
   const watchSignal = AbortSignal.any([signal, getModuleAbortSignal()]);
   const result = await watchSubagent(running, watchSignal, retry);
   if (watchSignal.aborted) return;
+  // A timed-out run's pane is handed to the user: record that before the
+  // notice goes out, so no sweep (this one or a later process's) closes it.
+  if (result.timedOut && artifactDir) {
+    markRegistryKeepOpen(artifactDir, result.timedOut.name, result.timedOut.surface);
+  }
   try {
     deliver(result);
   } catch (err) {
@@ -2866,10 +2942,16 @@ async function watchSubagentResults(
     // A failed notice must not leave a live subagent without a completion watch.
     console.error(`Subagent "${running.name}" timeout notice could not be delivered: ${err}`);
   }
-  if (!result.timedOut) return;
+  if (!result.timedOut) {
+    void sweepPanesFor(artifactDir);
+    return;
+  }
 
   const completion = await watchSubagent(result.timedOut, watchSignal, undefined, true);
-  if (!watchSignal.aborted) deliver(completion);
+  if (!watchSignal.aborted) {
+    deliver(completion);
+    void sweepPanesFor(artifactDir);
+  }
 }
 
 async function watchSubagent(
@@ -2939,11 +3021,11 @@ async function watchSubagent(
         // worktree's branch survives finishWorktree, so partial work is
         // recoverable rather than silently orphaned.
         finishHerdrAgentState(running);
-        closeSurface(surface);
+        await closeSurface(surface);
         const strandedBranch = running.worktreePath
           ? finishWorktree(running.worktreePath)?.branch
           : null;
-        runningSubagents.delete(running.id);
+        retireRun(running);
         if (strandedBranch) {
           console.error(`Subagent "${name}" stranded worktree branch: ${strandedBranch}`);
         }
@@ -2952,6 +3034,7 @@ async function watchSubagent(
           worktree: !!running.worktreePath,
         });
         runningSubagents.set(newRunning.id, newRunning);
+        repointRegistryToRun(retry.ctx, newRunning);
         return watchSubagent(newRunning, signal, {
           ctx: retry.ctx,
           params: relaunchParams,
@@ -2996,14 +3079,15 @@ async function watchSubagent(
       }
 
       finishHerdrAgentState(running);
-      if (!reconcile) closeSurface(surface);
+      const closed = reconcile ? null : await closeSurface(surface);
       const worktree = reconcile ? {} : finishRunningWorktree(running);
-      runningSubagents.delete(running.id);
+      retireRun(running);
 
       return {
         name,
         task,
         summary,
+        ...paneCloseFields(closed),
         ...(summaryIsFinalMessage ? structuredFields(summary, running.outputSchema) : {}),
         exitCode: result.exitCode,
         elapsed,
@@ -3038,14 +3122,15 @@ async function watchSubagent(
     const abortedRun =
       !!result.errorMessage && /abort/i.test(result.errorMessage) && result.reason === "error";
     finishHerdrAgentState(running, abortedRun ? "cancelled" : undefined);
-    if (!reconcile) closeSurface(surface);
+    const closed = reconcile ? null : await closeSurface(surface);
     const worktree = reconcile ? {} : finishRunningWorktree(running);
-    runningSubagents.delete(running.id);
+    retireRun(running);
 
     return {
       name,
       task,
       summary,
+      ...paneCloseFields(closed),
       sessionFile,
       ...(subagentSessionId ? { sessionId: subagentSessionId } : {}),
       exitCode: result.exitCode,
@@ -3056,13 +3141,16 @@ async function watchSubagent(
       ...worktree,
     };
   } catch (err: any) {
+    // The close result is recorded even here: a failed close on the error or
+    // cancelled path surfaces as paneCloseError, exactly like the happy paths.
+    let closed: SurfaceCloseResult | null = null;
     try {
       finishHerdrAgentState(running);
-      if (!reconcile) closeSurface(surface);
+      if (!reconcile) closed = await closeSurface(surface);
     } catch {}
     // Timed-out panes and worktrees remain under the user's control, even on abort.
     const worktree = reconcile ? {} : finishRunningWorktree(running);
-    runningSubagents.delete(running.id);
+    retireRun(running);
 
     if (signal.aborted) {
       return {
@@ -3073,6 +3161,7 @@ async function watchSubagent(
         elapsed: Math.floor((Date.now() - startTime) / 1000),
         error: "cancelled",
         sessionFile,
+        ...paneCloseFields(closed),
         ...worktree,
       };
     }
@@ -3083,6 +3172,7 @@ async function watchSubagent(
       exitCode: 1,
       elapsed: Math.floor((Date.now() - startTime) / 1000),
       error: err?.message ?? String(err),
+      ...paneCloseFields(closed),
       ...worktree,
     };
   }
@@ -3110,8 +3200,22 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     }
   });
 
-  // Clean up on session shutdown
-  pi.on("session_shutdown", (_event, _ctx) => {
+  // Clean up on session shutdown. session_shutdown fires before the session
+  // runtime is torn down and Pi awaits async handlers: emitSessionShutdownEvent
+  // awaits extensionRunner.emit, which awaits every handler, and each caller
+  // awaits it in turn (installed pi source, dist/core/extensions/runner.js:81
+  // and :828; dist/core/agent-session-runtime.js:125 and :331; the reload path
+  // at dist/core/agent-session.js:3168). The teardown below stays synchronous
+  // so it is not delayed; the pane sweep runs last, against a snapshot of the
+  // surfaces that were running, because runningSubagents is cleared here and
+  // the aborted watchers close their own panes.
+  pi.on("session_shutdown", (_event, ctx) => {
+    const runningSurfaces = new Set(Array.from(runningSubagents.values(), (r) => r.surface));
+    let shutdownArtifactDir: string | undefined;
+    try {
+      const sm = (ctx as any)?.sessionManager;
+      if (sm) shutdownArtifactDir = getArtifactDir(sm.getSessionDir(), sm.getSessionId());
+    } catch {}
     stopHumanWaitRefresh?.();
     stopHumanWaitRefresh = undefined;
     cancelBackgroundAgentStates();
@@ -3131,6 +3235,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       agent.abortController?.abort();
     }
     runningSubagents.clear();
+    return sweepPanesFor(shutdownArtifactDir, runningSurfaces).then(() => undefined);
   });
 
   // ── available-agents roster section ──
@@ -3358,6 +3463,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
                   ...(result.structuredOutput !== undefined ? { structuredOutput: result.structuredOutput } : {}),
                   ...(result.structuredOutputError ? { structuredOutputError: result.structuredOutputError } : {}),
                   ...(result.worktreeBranch ? { worktreeBranch: result.worktreeBranch } : {}),
+                  ...(result.paneCloseError ? { paneCloseError: result.paneCloseError } : {}),
                   ...(presentation.deliverablePath ? { deliverablePath: presentation.deliverablePath } : {}),
                 },
               },
@@ -3365,6 +3471,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             );
           },
           { ctx, params, retryCount: 0 },
+          parentArtifactDir,
         )
           .catch((err) => {
             updateWidget();
@@ -3855,12 +3962,15 @@ export default function subagentsExtension(pi: ExtensionAPI) {
                   sessionFile: sessionPath,
                   sessionId: resumedSessionId,
                   ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
+                  ...(result.paneCloseError ? { paneCloseError: result.paneCloseError } : {}),
                   ...(presentation.deliverablePath ? { deliverablePath: presentation.deliverablePath } : {}),
                 },
               },
               { triggerTurn: true, deliverAs: "steer" },
             );
           },
+          undefined,
+          parentArtifactDir,
         )
           .catch((err) => {
             updateWidget();
@@ -4058,6 +4168,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
                       ...(result.structuredOutput !== undefined ? { structuredOutput: result.structuredOutput } : {}),
                       ...(result.structuredOutputError ? { structuredOutputError: result.structuredOutputError } : {}),
                       ...(result.stats ? { stats: result.stats } : {}),
+                      ...(result.paneCloseError ? { paneCloseError: result.paneCloseError } : {}),
                       ...(presentation.deliverablePath ? { deliverablePath: presentation.deliverablePath } : {}),
                     },
                   },
@@ -4065,6 +4176,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
                 );
               },
               { ctx, params: taskParams, retryCount: 0 },
+              parentArtifactDir,
             )
               .catch((err) => {
                 updateWidget();

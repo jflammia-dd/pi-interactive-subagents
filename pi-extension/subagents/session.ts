@@ -284,6 +284,12 @@ export interface NameRegistryEntry {
    * pane — often the parent's own. Recorded so a mismatch can skip the probe.
    */
   herdrSession?: string;
+  /**
+   * Set when this run's watch timed out: its pane was handed to the user, so
+   * the backstop pane sweep must leave it open. A later registerName for the
+   * same name (a resume) writes a fresh entry and clears it.
+   */
+  keepOpen?: boolean;
 }
 
 export type NameRegistry = Record<string, NameRegistryEntry>;
@@ -328,6 +334,26 @@ export function registerName(
     // Best-effort: a failed registration only means resume-by-name won't find
     // this subagent later; it never breaks the spawn itself.
   }
+}
+
+/**
+ * Mark a registry entry keepOpen, but only while it still names `surface`.
+ * A resume may already have re-pointed the name at a new pane, and that
+ * pane is not the one handed to the user. Atomic like registerName and
+ * best-effort: a failed mark only means the sweep may close an idle,
+ * finished pane it would otherwise have left.
+ */
+export function markRegistryKeepOpen(artifactDir: string, name: string, surface: string): void {
+  try {
+    const registry = readNameRegistry(artifactDir);
+    const entry = registry[name];
+    if (!entry || entry.surface !== surface) return;
+    registry[name] = { ...entry, keepOpen: true };
+    const p = nameRegistryPath(artifactDir);
+    const tmp = `${p}.tmp-${process.pid}-${Math.random().toString(16).slice(2, 8)}`;
+    writeFileSync(tmp, JSON.stringify(registry, null, 2), "utf8");
+    renameSync(tmp, p);
+  } catch {}
 }
 
 /** Resolve a name to its registry entry within a spawner session, or null. */

@@ -53,9 +53,9 @@ export function sendLongCommand(
     : herdrBackend.sendLongCommand(surface, command, options);
 }
 
-export function readScreen(surface: string, lines = 50): string {
+export function readScreen(surface: string, lines = 50, timeoutMs?: number): string {
   return isRex()
-    ? rexBackend.readScreen(surface, lines)
+    ? rexBackend.readScreen(surface, lines, timeoutMs)
     : herdrBackend.readScreen(surface, lines);
 }
 
@@ -63,9 +63,42 @@ export function paneBusy(surface: string): boolean {
   return isRex() ? rexBackend.paneBusy(surface) : herdrBackend.paneBusy(surface);
 }
 
-export function closeSurface(surface: string): void {
-  if (isRex()) rexBackend.closeSurface(surface);
-  else herdrBackend.closeSurface(surface);
+export type SurfaceCloseResult = rexBackend.SurfaceCloseResult;
+
+/**
+ * Close a pane and report the outcome. Never throws past a backend failure
+ * it can name: rex verifies the block is gone (see rex.ts closeSurface).
+ * herdr's close is one explicit `pane close` that treats every failure as
+ * already gone, so its result is closed: true by that same contract.
+ */
+export async function closeSurface(surface: string): Promise<SurfaceCloseResult> {
+  if (isRex()) return rexBackend.closeSurface(surface);
+  herdrBackend.closeSurface(surface);
+  return { surface, closed: true, attempts: 1 };
+}
+
+// ── Backstop pane sweep primitives ──
+//
+// The sweep (pane-sweep.ts) runs only on rex. herdr's closeSurface is already
+// an explicit `pane close`, not typed input, so the 2026-12-16 leak does not
+// occur there. herdr pane ids also restart at w1 in every herdr session, so a
+// recorded id can name an unrelated live pane. Without a globally unique id
+// and a process-name probe the gate cannot be made safe, so on herdr these
+// report "unsupported" and the sweep does nothing.
+
+/** True when this host supports the backstop sweep (rex only). */
+export function supportsPaneSweep(): boolean {
+  return isRex();
+}
+
+/** Pane ids the host lists, or null when unknown or unsupported. */
+export function listSurfaces(): Set<string> | null {
+  return isRex() ? rexBackend.listBlocks() : null;
+}
+
+/** True only when the pane's foreground is an idle shell. False on herdr. */
+export function paneIdleShell(surface: string): boolean {
+  return isRex() ? rexBackend.paneIdleShell(surface) : false;
 }
 
 export async function pollForExit(

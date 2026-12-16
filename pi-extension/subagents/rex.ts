@@ -28,8 +28,13 @@
 //   into the shell, so exit detection uses the screen sentinel.
 // - `rex block send -b B TEXT` + `rex block send-key -b B enter` types and
 //   submits a command; `rex capture -b B --trim --unwrap` reads the screen.
-// - Sending `exit` + Enter closes the block, and the window too when the
-//   block owned it (probe-verified).
+// - `rex block close B` (positional id; live probe 2026-12-16, Rex Server
+//   2275) removes the block, and the window too when the block owned it. A
+//   `sleep 600` in the block's foreground was gone after the close, so the
+//   close tears down the foreground process as well. On a block that is
+//   already gone it exits 3 with `Error: block target "B" not found`.
+// - Typed input is not a close: on 2026-12-16 a finished subagent's block
+//   survived with an idle zsh after `exit` was typed into it.
 //
 // Rex has no agent-status sidebar API, so the reportAgentState family is a
 // no-op here; the dispatcher (mux.ts) routes those to herdr only.
@@ -316,9 +321,11 @@ export function sendLongCommand(
  * Read a block's screen. `--unwrap` joins soft-wrapped rows so a narrow
  * block cannot split a sentinel across lines. The tail is kept (callers
  * regex over recent output), matching herdr readScreen's --lines bound.
+ * timeoutMs defaults to the 30 s poll budget; callers that run on the
+ * extension host's event loop (the pane sweep) pass a shorter one.
  */
-export function readScreen(surface: string, lines = 50): string {
-  const out = rexCli(["capture", "-b", surface, "--trim", "--unwrap"], CAPTURE_TIMEOUT_MS);
+export function readScreen(surface: string, lines = 50, timeoutMs = CAPTURE_TIMEOUT_MS): string {
+  const out = rexCli(["capture", "-b", surface, "--trim", "--unwrap"], timeoutMs);
   return out.trimEnd().split("\n").slice(-Math.max(1, lines)).join("\n");
 }
 
@@ -346,43 +353,160 @@ export function paneBusy(surface: string): boolean {
   }
 }
 
-// ── Closing ──
+// ── Block listing ──
 
 /**
- * Close a block. Idempotent: closing a block that is already gone succeeds.
- *
- * Rex has no block-close CLI (only `rex window close`, which would take the
- * anchor's window with it for split placement), so the close is `exit` +
- * Enter: the shell exits and rex reaps the block, and the window too when
- * the block owned it (probe-verified). A ctrl+c first interrupts whatever
- * foreground process is still running, mirroring herdr's pane close killing
- * the pane's process. Best-effort, like herdr's closeSurface.
+ * The ids `rex block ls --json` lists, or null when the list cannot be read
+ * (rex server down, malformed reply). Null is not "no blocks": callers that
+ * gate a close on it must treat null as unknown.
  */
-export function closeSurface(surface: string): void {
-  ownedBlocks.delete(surface);
+export function listBlocks(): Set<string> | null {
   try {
-    rexCli(["block", "send-key", "-b", surface, "ctrl+c"]);
-  } catch {}
-  try {
-    rexCli(["block", "send", "-b", surface, "exit"]);
-    rexCli(["block", "send-key", "-b", surface, "enter"]);
+    const parsed = JSON.parse(rexCli(["block", "ls", "--json"]));
+    if (!Array.isArray(parsed?.blocks)) return null;
+    const ids = new Set<string>();
+    for (const b of parsed.blocks) {
+      if (typeof b?.block_id === "string") ids.add(b.block_id);
+    }
+    return ids;
   } catch {
-    // Already gone — the user closed it, or rex reaped it. Idempotent.
+    return null;
   }
 }
 
-// ── Exit polling ──
+/** Tri-state listing check: true listed, false not listed, null unknown. */
+export function blockListed(surface: string): boolean | null {
+  const ids = listBlocks();
+  return ids === null ? null : ids.has(surface);
+}
 
-/** Does `rex block ls` still list this block? */
+/**
+ * Does `rex block ls` still list this block? An unreadable list counts as
+ * gone, which is what pollForExit's disappearance grace period wants. The
+ * close verification uses blockListed instead, so an unreadable list there
+ * is reported as unconfirmed rather than as a successful close.
+ */
 export function blockExists(surface: string): boolean {
+  return blockListed(surface) === true;
+}
+
+// ── Closing ──
+
+/** Outcome of closeSurface, so the caller can record a block left open. */
+export interface SurfaceCloseResult {
+  surface: string;
+  /** True once the block is confirmed absent from `rex block ls`. */
+  closed: boolean;
+  /** `rex block close` calls issued (1, or 2 after a retry). */
+  attempts: number;
+  /** Why the close is not confirmed, when closed is false. */
+  error?: string;
+}
+
+// Each close attempt polls `rex block ls` for up to verifyMs, so the whole
+// close is bounded at about 2 s (two attempts). The live probe saw the block
+// gone on the first listing after the close, so the window is slack for a
+// loaded server, not an expected wait. Injectable for tests.
+const DEFAULT_CLOSE_TIMING = { verifyMs: 1_000, pollMs: 100 };
+let closeTiming = { ...DEFAULT_CLOSE_TIMING };
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** True when a failed `rex block close` says the block is already gone. */
+function isNotFoundError(err: any): boolean {
+  if (err?.status === 3) return true;
+  const text = `${err?.message ?? ""}\n${err?.stderr ?? ""}`;
+  return /not found/i.test(text);
+}
+
+/** Poll until the block is unlisted or the window ends. */
+async function waitUntilUnlisted(surface: string): Promise<boolean | null> {
+  const deadline = Date.now() + closeTiming.verifyMs;
+  let state = blockListed(surface);
+  while (state !== false && Date.now() < deadline) {
+    await sleep(closeTiming.pollMs);
+    state = blockListed(surface);
+  }
+  return state;
+}
+
+/**
+ * Close a block with the explicit `rex block close <id>` call, verify it is
+ * gone and report the outcome. Idempotent: a block that is already gone
+ * counts as closed. Never throws, because a close failure must not drop a
+ * finished subagent's result.
+ *
+ * No ctrl+c first, and no typed `exit`. The live probe showed `block close`
+ * removes a block whose foreground is still running (the process was gone
+ * afterwards), so an interrupt adds nothing. Root cause of the 2026-12-16
+ * leak: on an error run the child pi writes `${sessionFile}.exit`
+ * (subagent-done.ts) before it shuts down, and pollForExit's fast path
+ * returns on that sidecar immediately, so the old typed close landed in a
+ * still-running pi. pi consumed the ctrl+c and `exit` as prompt input, exited
+ * on its own and left an idle zsh, so the block stayed listed.
+ *
+ * Each attempt polls `rex block ls` for about 1 s. A block still listed after
+ * the first attempt gets one retry. If it is still listed after the retry,
+ * or the list cannot be read, one console.error line names the block and the
+ * result carries the reason. The backstop sweep will try again later.
+ */
+export async function closeSurface(surface: string): Promise<SurfaceCloseResult> {
+  ownedBlocks.delete(surface);
+  let lastError: string | undefined;
+  let lastState: boolean | null = null;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      rexCli(["block", "close", surface]);
+    } catch (err: any) {
+      if (!isNotFoundError(err)) {
+        lastError = String(err?.message ?? err).trim().split("\n").slice(0, 2).join(" ");
+      }
+    }
+    lastState = await waitUntilUnlisted(surface);
+    if (lastState === false) return { surface, closed: true, attempts: attempt };
+  }
+  const error =
+    lastState === null
+      ? `could not confirm the close: rex block ls was unreadable${lastError ? ` (close: ${lastError})` : ""}`
+      : `still listed after 2 close attempts${lastError ? ` (close: ${lastError})` : ""}`;
+  console.error(`[subagents] rex block ${surface} left open: ${error}`);
+  return { surface, closed: false, attempts: 2, error };
+}
+
+// ── Idle-shell gate for the backstop sweep ──
+
+const SHELL_NAMES = new Set(["zsh", "bash", "sh", "dash", "fish", "ksh", "tcsh", "csh"]);
+
+/** Process name without a login-shell dash or a directory. */
+function baseProcessName(name: unknown): string {
+  if (typeof name !== "string") return "";
+  return name.replace(/^-/, "").split("/").pop() ?? "";
+}
+
+/**
+ * True only when the block's foreground process is its own shell and that
+ * shell is a known shell binary. Fails CLOSED: an unreadable or partial
+ * reply is not idle. isBusyRexProcess fails open because it gates a refusal
+ * (resume), so this adds the strict field checks a close gate needs and then
+ * reuses it for the pid comparison.
+ */
+export function isIdleShellProcess(info: any): boolean {
+  if (!info) return false;
+  if (typeof info.foreground?.pid !== "number" || typeof info.child?.pid !== "number") return false;
+  if (isBusyRexProcess(info)) return false;
+  return SHELL_NAMES.has(baseProcessName(info.child?.name));
+}
+
+/** Live probe of isIdleShellProcess for one block. False on any error. */
+export function paneIdleShell(surface: string): boolean {
   try {
-    const blocks = JSON.parse(rexCli(["block", "ls", "--json"]));
-    return Array.isArray(blocks?.blocks) &&
-      blocks.blocks.some((b: any) => b?.block_id === surface);
+    return isIdleShellProcess(JSON.parse(rexCli(["block", "call", "-b", surface, "process"])));
   } catch {
     return false;
   }
 }
+
+// ── Exit polling ──
 
 /** The last sentinel match in captured text, or null. Capture group 1 is the exit code. */
 export function matchSentinel(text: string, id: string): { exitCode: number } | null {
@@ -576,5 +700,12 @@ export const __rexTest__ = {
   },
   resetOwnedBlocks: () => {
     ownedBlocks.clear();
+  },
+  isIdleShellProcess,
+  setCloseTiming: (timing: { verifyMs: number; pollMs: number }) => {
+    closeTiming = { ...timing };
+  },
+  resetCloseTiming: () => {
+    closeTiming = { ...DEFAULT_CLOSE_TIMING };
   },
 };

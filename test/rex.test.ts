@@ -4,8 +4,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { __rexTest__, createSurface, closeSurface } from "../pi-extension/subagents/rex.ts";
+import { __rexTest__, blockExists, createSurface, closeSurface } from "../pi-extension/subagents/rex.ts";
 import { __muxTest__ } from "../pi-extension/subagents/mux.ts";
+import { makeFakeRex } from "./fake-rex.ts";
 import { isValidMuxPaneId, readHumanWait, writeHumanWaitOwner, readHumanWaitOwner } from "../pi-extension/subagents/human-wait.ts";
 
 const { isBusyRexProcess, matchSentinel, parseRunOutput } = __rexTest__;
@@ -171,6 +172,8 @@ function installRexStub(opts: {
         ? opts.size(args[3])
         : JSON.stringify({ columns: 100, rows: 50, cell_width_px: 10, cell_height_px: 20 });
     }
+    if (args[0] === "block" && args[1] === "close") return "";
+    if (args[0] === "block" && args[1] === "ls") return JSON.stringify({ blocks: [] });
     if (args[0] === "run") {
       runCount += 1;
       if (opts.run) return opts.run(args, runCount);
@@ -373,15 +376,15 @@ it("tab placement is unchanged: new window, no split flag, no anchor, no size pr
   }
 });
 
-it("closeSurface stops tracking the block, so later spawns do not probe it", () => {
+it("closeSurface stops tracking the block, so later spawns do not probe it", async () => {
   resetOwnedBlocks();
   const stub = installRexStub({} as any);
+  const saved = process.env.REX_BLOCK;
+  process.env.REX_BLOCK = MY_BLOCK;
   try {
-    withEnv({ REX_BLOCK: MY_BLOCK }, () => {
-      const created = createSurface("scout-1"); // block:new1
-      closeSurface(created);
-      createSurface("scout-2");
-    });
+    const created = createSurface("scout-1"); // block:new1
+    await closeSurface(created);
+    createSurface("scout-2");
     const probed = stub.calls.filter((c) => c[0] === "block" && c[1] === "call" && c[4] === "size");
     assert.equal(
       probed.some((c) => c[3] === "block:new1"),
@@ -390,8 +393,153 @@ it("closeSurface stops tracking the block, so later spawns do not probe it", () 
     );
     assert.equal(flagValue(stub.runCalls[1], "-b"), MY_BLOCK);
   } finally {
+    if (saved === undefined) delete process.env.REX_BLOCK;
+    else process.env.REX_BLOCK = saved;
     resetRexCli();
     resetOwnedBlocks();
+  }
+});
+
+// ── closeSurface: explicit `rex block close` with verification ──
+//
+// 2026-12-16: a finished subagent's block survived because closeSurface only
+// TYPED `exit` into it and never checked the result. The fake below ignores
+// typed input, so only an explicit `block close` removes a block.
+
+const CLOSE_BLOCK = "block:01a28000-0000-7000-8000-000000000001";
+
+/** Run fn with the fake installed, fast close timing and console.error captured. */
+async function withFakeClose(
+  fake: ReturnType<typeof makeFakeRex>,
+  fn: (errors: string[]) => Promise<void>,
+): Promise<void> {
+  const errors: string[] = [];
+  const origError = console.error;
+  console.error = (...args: unknown[]) => {
+    errors.push(args.map(String).join(" "));
+  };
+  setRexCli(fake.cli);
+  // Optional so the red run on the pre-fix module fails on the assertions,
+  // not on a missing test hook.
+  (__rexTest__ as any).setCloseTiming?.({ verifyMs: 60, pollMs: 5 });
+  try {
+    await fn(errors);
+  } finally {
+    console.error = origError;
+    resetRexCli();
+    (__rexTest__ as any).resetCloseTiming?.();
+  }
+}
+
+it("closeSurface issues `rex block close` and verifies the block is gone", async () => {
+  const fake = makeFakeRex([{ id: CLOSE_BLOCK }]);
+  await withFakeClose(fake, async (errors) => {
+    const result: any = await closeSurface(CLOSE_BLOCK);
+    assert.equal(fake.listed(CLOSE_BLOCK), false, "block must not be listed after closeSurface");
+    assert.deepEqual(fake.closeCalls(CLOSE_BLOCK)[0], ["block", "close", CLOSE_BLOCK]);
+    assert.ok(
+      fake.calls.some((c) => c[0] === "block" && c[1] === "ls"),
+      "closeSurface must poll `rex block ls` to verify the close",
+    );
+    assert.equal(result?.closed, true);
+    assert.equal(result?.attempts, 1);
+    assert.deepEqual(errors, []);
+    assert.equal(
+      fake.calls.some((c) => c[1] === "send" && c.includes("exit")),
+      false,
+      "typing `exit` would land as a prompt in a pane still running pi",
+    );
+  });
+});
+
+// Root cause regression (2026-12-16): on an error run the child pi writes
+// `${sessionFile}.exit` (subagent-done.ts) before it shuts down, and
+// pollForExit's fast path returns on that sidecar immediately, so the close
+// raced a still-running pi. The block below models that moment: its
+// foreground is pi (busy) and the fake consumes typed input with no effect.
+// HEAD's closeSurface only typed ctrl+c and `exit`, so the block stayed
+// listed; only an explicit `block close` removes it.
+
+it("closeSurface closes a block whose foreground is still busy pi, where typed input is consumed", async () => {
+  const fake = makeFakeRex([
+    { id: CLOSE_BLOCK, childPid: 500, childName: "zsh", fgPid: 501, fgName: "pi" },
+  ]);
+  await withFakeClose(fake, async (errors) => {
+    const result: any = await closeSurface(CLOSE_BLOCK);
+    assert.equal(
+      fake.listed(CLOSE_BLOCK),
+      false,
+      "the block must be closed even while pi is still its foreground",
+    );
+    assert.deepEqual(fake.closeCalls(CLOSE_BLOCK)[0], ["block", "close", CLOSE_BLOCK]);
+    assert.ok(
+      fake.calls.some((c) => c[0] === "block" && c[1] === "ls"),
+      "the close must be verified against `rex block ls`",
+    );
+    assert.equal(result?.closed, true);
+    assert.equal(result?.attempts, 1);
+    assert.deepEqual(errors, []);
+  });
+});
+
+it("closeSurface retries once when the first close leaves the block listed", async () => {
+  const fake = makeFakeRex([{ id: CLOSE_BLOCK, ignoreCloses: 1 }]);
+  await withFakeClose(fake, async (errors) => {
+    const result: any = await closeSurface(CLOSE_BLOCK);
+    assert.equal(fake.closeCalls(CLOSE_BLOCK).length, 2, "exactly one retry");
+    assert.equal(fake.listed(CLOSE_BLOCK), false);
+    assert.equal(result?.closed, true);
+    assert.equal(result?.attempts, 2);
+    assert.deepEqual(errors, []);
+  });
+});
+
+it("closeSurface logs one error and returns a failure when both closes leave the block", async () => {
+  const fake = makeFakeRex([{ id: CLOSE_BLOCK, ignoreCloses: 99 }]);
+  await withFakeClose(fake, async (errors) => {
+    const result: any = await closeSurface(CLOSE_BLOCK);
+    assert.equal(fake.closeCalls(CLOSE_BLOCK).length, 2, "one close plus one retry, no more");
+    assert.equal(fake.listed(CLOSE_BLOCK), true);
+    assert.equal(result?.closed, false);
+    assert.equal(result?.attempts, 2);
+    assert.match(String(result?.error), /still listed/);
+    assert.equal(errors.length, 1, `expected one console.error line, got: ${JSON.stringify(errors)}`);
+    assert.ok(errors[0].includes(CLOSE_BLOCK), "the error line names the block");
+  });
+});
+
+it("closeSurface on an already-gone block succeeds without logging", async () => {
+  const fake = makeFakeRex([]);
+  await withFakeClose(fake, async (errors) => {
+    const result: any = await closeSurface(CLOSE_BLOCK);
+    assert.equal(result?.closed, true);
+    assert.equal(result?.attempts, 1);
+    assert.deepEqual(errors, []);
+  });
+});
+
+it("closeSurface reports an unverifiable close as unconfirmed, not as still listed", async () => {
+  const fake = makeFakeRex([{ id: CLOSE_BLOCK, ignoreCloses: 99 }]);
+  fake.setLsFails(true);
+  await withFakeClose(fake, async (errors) => {
+    const result: any = await closeSurface(CLOSE_BLOCK);
+    assert.equal(result?.closed, false);
+    assert.match(String(result?.error), /could not confirm/);
+    assert.doesNotMatch(String(result?.error), /still listed/);
+    assert.equal(errors.length, 1);
+    assert.ok(errors[0].includes(CLOSE_BLOCK));
+  });
+});
+
+it("blockExists keeps failing toward gone when `rex block ls` errors", () => {
+  const fake = makeFakeRex([{ id: CLOSE_BLOCK }]);
+  setRexCli(fake.cli);
+  try {
+    assert.equal(blockExists(CLOSE_BLOCK), true);
+    fake.setLsFails(true);
+    assert.equal(blockExists(CLOSE_BLOCK), false);
+  } finally {
+    resetRexCli();
   }
 });
 
