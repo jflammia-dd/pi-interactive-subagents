@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { __rexTest__ } from "../pi-extension/subagents/rex.ts";
+import { __rexTest__, createSurface, closeSurface } from "../pi-extension/subagents/rex.ts";
 import { __muxTest__ } from "../pi-extension/subagents/mux.ts";
 import { isValidMuxPaneId, readHumanWait, writeHumanWaitOwner, readHumanWaitOwner } from "../pi-extension/subagents/human-wait.ts";
 
@@ -133,6 +133,419 @@ it("muxSessionId falls back through HERDR_SESSION to REX_SERVER", () => {
   withEnv({ HERDR_SESSION: undefined, REX_SERVER: undefined }, () => {
     assert.equal(muxSessionId(), "");
   });
+});
+
+// ── best-fit split placement (injectable CLI; never runs the real binary) ──
+
+const {
+  parseBlockSize,
+  chooseRexSplit,
+  setRexCli,
+  resetRexCli,
+  resetOwnedBlocks,
+} = __rexTest__ as any;
+
+it("exposes an injectable rex CLI and pure best-fit helpers for tests", () => {
+  assert.equal(typeof setRexCli, "function", "rexCli must be injectable so tests never run the real binary");
+  assert.equal(typeof resetRexCli, "function");
+  assert.equal(typeof resetOwnedBlocks, "function");
+  assert.equal(typeof parseBlockSize, "function");
+  assert.equal(typeof chooseRexSplit, "function");
+});
+
+/** Install a recording stub for the rex CLI. `size` may throw or return
+ * malformed output to simulate a closed or unreadable block; `run` may
+ * throw to simulate a failed spawn (runIndex counts run calls from 1). */
+function installRexStub(opts: {
+  size?: (block: string) => string;
+  run?: (args: string[], runIndex: number) => string;
+}): { calls: string[][]; timeouts: (number | undefined)[]; runCalls: string[][] } {
+  const calls: string[][] = [];
+  const timeouts: (number | undefined)[] = [];
+  let runCount = 0;
+  setRexCli((args: string[], timeout?: number) => {
+    calls.push(args);
+    timeouts.push(timeout);
+    if (args[0] === "block" && args[1] === "call" && args[4] === "size") {
+      return opts.size
+        ? opts.size(args[3])
+        : JSON.stringify({ columns: 100, rows: 50, cell_width_px: 10, cell_height_px: 20 });
+    }
+    if (args[0] === "run") {
+      runCount += 1;
+      if (opts.run) return opts.run(args, runCount);
+      return JSON.stringify({ window_id: "window:w1", block_ids: [`block:new${runCount}`] });
+    }
+    throw new Error(`unexpected rex call in test: rex ${args.join(" ")}`);
+  });
+  return {
+    calls,
+    timeouts,
+    get runCalls() {
+      return calls.filter((c) => c[0] === "run");
+    },
+  };
+}
+
+/** The `rex block call -b B size` calls a stub recorded, args only. */
+function sizeProbeCalls(stub: { calls: string[][] }): string[][] {
+  return stub.calls.filter((c) => c[0] === "block" && c[1] === "call" && c[4] === "size");
+}
+
+function flagValue(args: string[], flag: string): string | undefined {
+  const i = args.indexOf(flag);
+  return i >= 0 ? args[i + 1] : undefined;
+}
+
+/** Value of a `--flag=value` token (rex spellings like `--split=right`). */
+function flagEqualsValue(args: string[], flag: string): string | undefined {
+  const prefix = `${flag}=`;
+  const token = args.find((a) => a.startsWith(prefix));
+  return token ? token.slice(prefix.length) : undefined;
+}
+
+const MY_BLOCK = "block:01a27f73-65db-7e34-807f-6008ad8518a3";
+
+function sizeJson(columns: number, rows: number, cellWidthPx = 10, cellHeightPx = 10): string {
+  // Extra fields mirror the real reply (live probe 2026-12-16: owner, desired).
+  return JSON.stringify({
+    columns,
+    rows,
+    cell_width_px: cellWidthPx,
+    cell_height_px: cellHeightPx,
+    owner: "client:probe",
+    desired: [],
+  });
+}
+
+it("parseBlockSize reads the real size reply shape into pixel dimensions", () => {
+  // Ground truth from `rex block call -b $REX_BLOCK size` (2026-12-16).
+  const live = '{"columns":199,"rows":53,"cell_width_px":22,"cell_height_px":48,"owner":"c","desired":[]}';
+  assert.deepEqual(parseBlockSize(live), { widthPx: 199 * 22, heightPx: 53 * 48 });
+  assert.deepEqual(parseBlockSize(sizeJson(40, 100, 10, 10)), { widthPx: 400, heightPx: 1000 });
+});
+
+it("parseBlockSize rejects malformed size replies", () => {
+  assert.equal(parseBlockSize("not json"), null);
+  assert.equal(parseBlockSize("{}"), null);
+  assert.equal(parseBlockSize(JSON.stringify({ columns: 10, rows: 5 })), null);
+  assert.equal(parseBlockSize(JSON.stringify({ columns: "x", rows: 5, cell_width_px: 1, cell_height_px: 1 })), null);
+});
+
+it("chooseRexSplit anchors on the largest pixel area and cuts across the long axis", () => {
+  const small = { block: "block:small", widthPx: 100, heightPx: 50 };
+  const large = { block: "block:large", widthPx: 400, heightPx: 800 };
+  assert.deepEqual(chooseRexSplit([small, large]), { anchor: "block:large", direction: "below" });
+  assert.deepEqual(chooseRexSplit([large, small]), { anchor: "block:large", direction: "below" });
+  // Wide (width >= height) cuts right; tall cuts below.
+  assert.deepEqual(chooseRexSplit([{ block: "b", widthPx: 800, heightPx: 400 }]), {
+    anchor: "b",
+    direction: "right",
+  });
+  assert.deepEqual(chooseRexSplit([{ block: "b", widthPx: 400, heightPx: 400 }]), {
+    anchor: "b",
+    direction: "right",
+  });
+  assert.equal(chooseRexSplit([]), null);
+});
+
+it("a wide anchor splits right beside the pi block", () => {
+  resetOwnedBlocks();
+  const stub = installRexStub({ size: () => sizeJson(199, 53, 22, 48) } as any);
+  try {
+    withEnv({ REX_BLOCK: MY_BLOCK }, () => {
+      createSurface("scout-1");
+    });
+    assert.equal(stub.runCalls.length, 1);
+    const args = stub.runCalls[0];
+    assert.equal(flagEqualsValue(args, "--split"), "right", `run args: ${args.join(" ")}`);
+    assert.equal(flagValue(args, "-b"), MY_BLOCK);
+  } finally {
+    resetRexCli();
+    resetOwnedBlocks();
+  }
+});
+
+it("a tall anchor splits below the pi block", () => {
+  resetOwnedBlocks();
+  const stub = installRexStub({ size: () => sizeJson(40, 100, 10, 10) } as any);
+  try {
+    withEnv({ REX_BLOCK: MY_BLOCK }, () => {
+      createSurface("scout-1");
+    });
+    assert.equal(flagEqualsValue(stub.runCalls[0], "--split"), "below", `run args: ${stub.runCalls[0].join(" ")}`);
+    assert.equal(flagValue(stub.runCalls[0], "-b"), MY_BLOCK);
+  } finally {
+    resetRexCli();
+    resetOwnedBlocks();
+  }
+});
+
+it("anchors on the largest of several candidates, including blocks this process created", () => {
+  resetOwnedBlocks();
+  const sizes = new Map<string, string>([
+    [MY_BLOCK, sizeJson(100, 50, 10, 10)], // 1000 x 500 px
+    ["block:new1", sizeJson(199, 53, 22, 48)], // 4378 x 2544 px: the largest
+  ]);
+  const stub = installRexStub({ size: (b) => sizes.get(b) ?? sizeJson(10, 10) } as any);
+  try {
+    withEnv({ REX_BLOCK: MY_BLOCK }, () => {
+      createSurface("scout-1"); // creates block:new1, tracked as owned
+      createSurface("scout-2"); // must anchor on block:new1
+    });
+    assert.equal(stub.runCalls.length, 2);
+    assert.equal(flagValue(stub.runCalls[0], "-b"), MY_BLOCK, "first spawn anchors on the pi block");
+    assert.equal(flagValue(stub.runCalls[1], "-b"), "block:new1", "second spawn anchors on the larger owned block");
+    assert.equal(flagEqualsValue(stub.runCalls[1], "--split"), "right", "the large block is wide");
+  } finally {
+    resetRexCli();
+    resetOwnedBlocks();
+  }
+});
+
+it("skips a candidate whose size call fails and uses the readable one", () => {
+  resetOwnedBlocks();
+  const stub = installRexStub({
+    size: (b) => {
+      if (b === MY_BLOCK) throw new Error("block closed");
+      return sizeJson(199, 53, 22, 48);
+    },
+  } as any);
+  try {
+    withEnv({ REX_BLOCK: MY_BLOCK }, () => {
+      createSurface("scout-1"); // creates block:new1
+      createSurface("scout-2"); // pi block unreadable: must anchor on block:new1
+    });
+    assert.equal(flagValue(stub.runCalls[1], "-b"), "block:new1");
+    assert.equal(flagEqualsValue(stub.runCalls[1], "--split"), "right");
+  } finally {
+    resetRexCli();
+    resetOwnedBlocks();
+  }
+});
+
+it("falls back to today's behavior when no candidate size can be read", () => {
+  resetOwnedBlocks();
+  const stub = installRexStub({
+    size: () => {
+      throw new Error("rex block call size failed");
+    },
+  } as any);
+  try {
+    withEnv({ REX_BLOCK: MY_BLOCK }, () => {
+      createSurface("scout-1");
+      createSurface("scout-2");
+    });
+    // Both spawns: exactly the old fixed command line.
+    for (const args of stub.runCalls) {
+      assert.equal(flagEqualsValue(args, "--split"), "right", `run args: ${args.join(" ")}`);
+      assert.equal(flagValue(args, "-b"), MY_BLOCK);
+    }
+    assert.equal(stub.runCalls.length, 2);
+  } finally {
+    resetRexCli();
+    resetOwnedBlocks();
+  }
+});
+
+it("tab placement is unchanged: new window, no split flag, no anchor, no size probes", () => {
+  resetOwnedBlocks();
+  const stub = installRexStub({} as any);
+  try {
+    withEnv({ REX_BLOCK: MY_BLOCK }, () => {
+      createSurface("scout-1", "tab");
+    });
+    assert.equal(stub.runCalls.length, 1);
+    const args = stub.runCalls[0];
+    assert.equal(args.some((a) => a.startsWith("--split")), false, `run args: ${args.join(" ")}`);
+    assert.equal(args.some((_, i) => args[i] === "-b"), false, `run args: ${args.join(" ")}`);
+    assert.equal(
+      stub.calls.some((c) => c[0] === "block" && c[1] === "call" && c[4] === "size"),
+      false,
+      "tab placement must not probe block sizes",
+    );
+    assert.deepEqual(args.slice(0, 5), ["run", "--label", "scout-1", "--focus=false", "--json"]);
+    assert.equal(args[args.length - 2], "--");
+    assert.equal(args[args.length - 1], "zsh");
+  } finally {
+    resetRexCli();
+    resetOwnedBlocks();
+  }
+});
+
+it("closeSurface stops tracking the block, so later spawns do not probe it", () => {
+  resetOwnedBlocks();
+  const stub = installRexStub({} as any);
+  try {
+    withEnv({ REX_BLOCK: MY_BLOCK }, () => {
+      const created = createSurface("scout-1"); // block:new1
+      closeSurface(created);
+      createSurface("scout-2");
+    });
+    const probed = stub.calls.filter((c) => c[0] === "block" && c[1] === "call" && c[4] === "size");
+    assert.equal(
+      probed.some((c) => c[3] === "block:new1"),
+      false,
+      "a closed block must not be probed again",
+    );
+    assert.equal(flagValue(stub.runCalls[1], "-b"), MY_BLOCK);
+  } finally {
+    resetRexCli();
+    resetOwnedBlocks();
+  }
+});
+
+it("size probes carry a short 2s timeout so a hung rex server cannot freeze spawns", () => {
+  resetOwnedBlocks();
+  const stub = installRexStub({} as any);
+  try {
+    withEnv({ REX_BLOCK: MY_BLOCK }, () => {
+      createSurface("scout-1");
+      createSurface("scout-2"); // two candidates probed
+    });
+    const probes = stub.calls
+      .map((c, i) => (c[0] === "block" && c[1] === "call" && c[4] === "size" ? i : -1))
+      .filter((i) => i >= 0);
+    assert.ok(probes.length >= 2, "each spawn must probe every candidate");
+    for (const i of probes) {
+      assert.equal(
+        stub.timeouts[i],
+        2_000,
+        `size probe must carry the 2s timeout: rex ${stub.calls[i].join(" ")}`,
+      );
+    }
+  } finally {
+    resetRexCli();
+    resetOwnedBlocks();
+  }
+});
+
+it("an area tie anchors on an owned block so the pi pane is split last", () => {
+  resetOwnedBlocks();
+  const sizes = new Map<string, string>([
+    [MY_BLOCK, sizeJson(100, 50, 10, 10)], // 1000 x 500 px
+    ["block:new1", sizeJson(100, 50, 10, 10)], // same area: the tie
+  ]);
+  const stub = installRexStub({ size: (b) => sizes.get(b) ?? sizeJson(10, 10) } as any);
+  try {
+    withEnv({ REX_BLOCK: MY_BLOCK }, () => {
+      createSurface("scout-1"); // creates block:new1 with the same area
+      createSurface("scout-2"); // tie: must split the owned block
+    });
+    assert.equal(
+      flagValue(stub.runCalls[1], "-b"),
+      "block:new1",
+      "a tie must anchor on the owned block, not the pane the user types in",
+    );
+  } finally {
+    resetRexCli();
+    resetOwnedBlocks();
+  }
+});
+
+it("a dead owned block is probed once, not again on later spawns", () => {
+  resetOwnedBlocks();
+  const stub = installRexStub({
+    size: (b) => {
+      if (b === "block:new1") throw new Error("block closed");
+      return sizeJson(199, 53, 22, 48);
+    },
+  } as any);
+  try {
+    withEnv({ REX_BLOCK: MY_BLOCK }, () => {
+      createSurface("scout-1"); // creates block:new1
+      createSurface("scout-2"); // probes block:new1 once: it throws
+      createSurface("scout-3"); // must not probe block:new1 again
+    });
+    assert.equal(
+      sizeProbeCalls(stub).filter((c) => c[3] === "block:new1").length,
+      1,
+      "a dead block must be probed exactly once, then pruned from tracking",
+    );
+  } finally {
+    resetRexCli();
+    resetOwnedBlocks();
+  }
+});
+
+it("retries once with the fixed fallback command line when the best-fit run fails", () => {
+  resetOwnedBlocks();
+  const sizes = new Map<string, string>([
+    [MY_BLOCK, sizeJson(100, 50, 10, 10)], // 1000 x 500 px
+    ["block:new1", sizeJson(199, 53, 22, 48)], // 4378 x 2544 px: the largest
+  ]);
+  const stub = installRexStub({
+    size: (b) => sizes.get(b) ?? sizeJson(10, 10),
+    run: (_args, runIndex) => {
+      if (runIndex === 2) throw new Error("anchor closed between probe and run");
+      return JSON.stringify({ window_id: "window:w1", block_ids: [`block:new${runIndex}`] });
+    },
+  } as any);
+  try {
+    withEnv({ REX_BLOCK: MY_BLOCK }, () => {
+      createSurface("scout-1"); // best-fit on MY_BLOCK: creates block:new1
+      const block = createSurface("scout-2"); // best-fit on block:new1 fails
+      assert.equal(block, "block:new3", "the retry run must supply the block");
+    });
+    assert.equal(stub.runCalls.length, 3, "two spawns plus exactly one retry");
+    assert.equal(flagValue(stub.runCalls[1], "-b"), "block:new1", "the failed run was the best-fit one");
+    assert.deepEqual(
+      stub.runCalls[2],
+      ["run", "--label", "scout-2", "--focus=false", "--json", "--split=right", "-b", MY_BLOCK, "--", "zsh"],
+      "the retry must be the exact fixed fallback command line",
+    );
+  } finally {
+    resetRexCli();
+    resetOwnedBlocks();
+  }
+});
+
+it("propagates the error when the fallback run also fails", () => {
+  resetOwnedBlocks();
+  const stub = installRexStub({
+    size: () => sizeJson(199, 53, 22, 48),
+    run: () => {
+      throw new Error("rex run failed");
+    },
+  } as any);
+  try {
+    withEnv({ REX_BLOCK: MY_BLOCK }, () => {
+      assert.throws(() => createSurface("scout-1"), /rex run failed/);
+    });
+    assert.equal(
+      stub.runCalls.length,
+      2,
+      "one best-fit attempt plus one fallback retry, then the error propagates",
+    );
+  } finally {
+    resetRexCli();
+    resetOwnedBlocks();
+  }
+});
+
+it("skips a candidate whose size output is malformed and anchors on the readable one", () => {
+  resetOwnedBlocks();
+  const sizes = new Map<string, string>([
+    [MY_BLOCK, sizeJson(199, 53, 22, 48)], // readable: must anchor here
+    ["block:new1", "not json"], // malformed: skipped, never re-probed
+  ]);
+  const stub = installRexStub({ size: (b) => sizes.get(b) ?? sizeJson(10, 10) } as any);
+  try {
+    withEnv({ REX_BLOCK: MY_BLOCK }, () => {
+      createSurface("scout-1"); // creates block:new1
+      createSurface("scout-2"); // block:new1 malformed: anchor on MY_BLOCK
+      createSurface("scout-3"); // block:new1 pruned: not probed again
+    });
+    assert.equal(flagValue(stub.runCalls[1], "-b"), MY_BLOCK, "the malformed candidate must be skipped");
+    assert.equal(
+      sizeProbeCalls(stub).filter((c) => c[3] === "block:new1").length,
+      1,
+      "a malformed owned block must be probed once, then pruned",
+    );
+  } finally {
+    resetRexCli();
+    resetOwnedBlocks();
+  }
 });
 
 // ── human-wait sidecars under a rex host ──

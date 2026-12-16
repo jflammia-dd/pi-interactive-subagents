@@ -12,6 +12,16 @@
 //   Without --split the block lands in a new window (herdr "tab" placement);
 //   with --split=right it lands beside the anchor in the anchor's window
 //   (herdr "split" placement).
+// - `rex run --split=below -b ANCHOR --focus=false --json` (live probe
+//   2026-12-16, main session): on an anchor of 24 cols x 34 rows
+//   (528 x 1632 px) it produced two blocks of 24 x 16 (528 x 768 px) each,
+//   both in the anchor's window; width unchanged, height halved minus the
+//   divider. The JSON reply carries anchor_id, block_ids, split_ids and
+//   revision. So both split directions halve the anchor within its window,
+//   which the best-fit placement depends on.
+// - A block created with --focus=false in a NEW window reports a default
+//   80 x 24 size because no client renders that window, so best-fit only
+//   measures meaningfully for blocks in a displayed window.
 // - `rex block call -b B process` answers {last_exit, child, foreground}:
 //   an idle shell has foreground.pid === child.pid; a running command has
 //   foreground.pid !== child.pid. last_exit stays null for commands typed
@@ -32,14 +42,23 @@ import { interpretExitSidecar, sentinelEcho, sentinelPattern, shellEscape, type 
 
 const REX_TIMEOUT_MS = 15_000;
 const CAPTURE_TIMEOUT_MS = 30_000;
+// Size probes are tiny JSON replies; a short timeout keeps a hung rex
+// server from freezing the batch, since every spawn probes every candidate.
+const SIZE_PROBE_TIMEOUT_MS = 2_000;
 
-function rexCli(args: string[], timeout = REX_TIMEOUT_MS): string {
-  return execFileSync("rex", args, {
+/** The rex CLI entry point, so tests can stub it and never run the real binary. */
+type RexCli = (args: string[], timeout?: number) => string;
+
+const defaultRexCli: RexCli = (args, timeout = REX_TIMEOUT_MS) =>
+  execFileSync("rex", args, {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
     timeout,
   });
-}
+
+// Injectable for tests: swapped via __rexTest__.setRexCli and restored with
+// resetRexCli. Every rex call in this module goes through this binding.
+let rexCli: RexCli = defaultRexCli;
 
 /** True when this pi process runs inside a rex block. */
 export function isRexAvailable(): boolean {
@@ -72,11 +91,132 @@ export function parseRunOutput(output: string): string {
 }
 
 /**
+ * Blocks this process created for `split`-placement subagents, so best-fit
+ * placement can split the largest block we own instead of always halving
+ * the pi block (measured 2026-12-16: repeated right-splits squeezed a live
+ * block to 2 columns x 53 rows). Cleared by closeSurface; entries whose
+ * size probe fails (closed by hand, malformed reply) are pruned so later
+ * spawns do not re-probe them.
+ */
+const ownedBlocks = new Set<string>();
+
+/** Parse `rex block call -b B size` output into pixel dimensions, or null.
+ *
+ * Ground truth (live probe 2026-12-16): the reply carries columns, rows,
+ * cell_width_px and cell_height_px (plus owner/desired we do not need).
+ * Pixel width is columns * cell_width_px, height rows * cell_height_px.
+ * Testable pure part of the best-fit placement. */
+export function parseBlockSize(
+  output: string,
+): { widthPx: number; heightPx: number } | null {
+  let parsed: any;
+  try {
+    parsed = JSON.parse(output);
+  } catch {
+    return null;
+  }
+  const columns = parsed?.columns;
+  const rows = parsed?.rows;
+  const cellWidth = parsed?.cell_width_px;
+  const cellHeight = parsed?.cell_height_px;
+  if (
+    typeof columns !== "number" ||
+    typeof rows !== "number" ||
+    typeof cellWidth !== "number" ||
+    typeof cellHeight !== "number"
+  ) {
+    return null;
+  }
+  return { widthPx: columns * cellWidth, heightPx: rows * cellHeight };
+}
+
+export interface RexSplit {
+  anchor: string;
+  direction: "right" | "below";
+}
+
+/**
+ * Pick the anchor and split direction for a new subagent block.
+ *
+ * The anchor is the candidate with the largest pixel area, and the cut goes
+ * across the anchor's long axis: `right` when it is at least as wide as it
+ * is tall, `below` otherwise (`rex run --split` accepts right, left, above,
+ * below; verified via `rex run --help`). Splitting the largest block keeps
+ * every block within 2x of every other instead of halving the pi block on
+ * every spawn. Testable pure part; returns null when no candidate is usable.
+ */
+export function chooseRexSplit(
+  candidates: { block: string; widthPx: number; heightPx: number }[],
+): RexSplit | null {
+  const target = [...candidates].sort(
+    (a, b) => b.widthPx * b.heightPx - a.widthPx * a.heightPx,
+  )[0];
+  if (!target) return null;
+  return {
+    anchor: target.block,
+    direction: target.widthPx >= target.heightPx ? "right" : "below",
+  };
+}
+
+/**
+ * Best-fit target for a split placement: the largest readable candidate
+ * among the blocks this process created and this pi's own block (REX_BLOCK).
+ * Owned blocks come first in the candidate list so an area tie splits a
+ * subagent block instead of the pi block, the pane the user is typing in.
+ *
+ * Each candidate costs one read-only `rex block call -b B size` with a
+ * short timeout, so a hung rex server cannot freeze the batch. A candidate
+ * whose probe fails (closed block, malformed reply) is skipped and, when
+ * owned, dropped from tracking so later spawns do not re-probe it.
+ * REX_BLOCK is never in ownedBlocks, so pruning only affects blocks this
+ * process created. A block in a window no client renders reports a default
+ * 80 x 24 size (probe-verified), so best-fit only measures meaningfully for
+ * blocks in a displayed window; a default-sized candidate simply loses to a
+ * larger displayed one. Null means no candidate could be measured and the
+ * caller must fall back to the fixed anchor. Cost: a spawn probes every
+ * owned block, so a parallel batch of n costs O(n^2) size calls overall,
+ * accepted, same shape as herdr's tiling, and each call is a small JSON
+ * reply measured in milliseconds.
+ */
+function pickSplitTarget(): RexSplit | null {
+  const candidates = [...ownedBlocks, process.env.REX_BLOCK].filter(
+    (b): b is string => typeof b === "string" && b !== "",
+  );
+  const sized: { block: string; widthPx: number; heightPx: number }[] = [];
+  for (const block of candidates) {
+    let size: { widthPx: number; heightPx: number } | null = null;
+    try {
+      size = parseBlockSize(
+        rexCli(["block", "call", "-b", block, "size"], SIZE_PROBE_TIMEOUT_MS),
+      );
+    } catch {
+      // Closed, hung or unreadable block: fall through to prune it below.
+    }
+    if (size) {
+      sized.push({ block, ...size });
+    } else {
+      // Unmeasured (probe threw or reply unparseable): stop tracking it so
+      // later spawns skip it. No-op for REX_BLOCK, which is never owned.
+      ownedBlocks.delete(block);
+    }
+  }
+  return chooseRexSplit(sized);
+}
+
+/**
  * Create a new rex block for a subagent. Never steals focus (--focus=false),
  * matching herdr's createSurface contract.
  *
- * `split` (the default) places the block beside this pi's own block
- * (REX_BLOCK anchor) in the same window; `tab` places it in a new window.
+ * `split` (the default) places the block beside the best-fit anchor, the
+ * largest of the subagent blocks this process created and this pi's own
+ * block (REX_BLOCK), cut across its long axis (right when wide, below when
+ * tall), in the anchor's window. Area ties go to a subagent block so the pi
+ * pane is split last. When no candidate's size can be read it falls back to
+ * the original fixed behavior: `--split=right` beside REX_BLOCK. If the
+ * best-fit run fails (the anchor was closed by hand between the probe and
+ * the run), it retries once with that same fixed fallback command line; a
+ * second failure propagates. `tab` places it in a new window, unchanged.
+ *
  * The block runs a zsh; the launch command is typed into it afterwards via
  * sendCommand/sendLongCommand, exactly like the herdr flow.
  */
@@ -89,14 +229,42 @@ export function createSurface(
     throw new Error(`rex is required for subagents. ${muxSetupHint()}`);
   }
   const args = ["run", "--label", name, "--focus=false", "--json"];
+  let bestFit = false;
   if (placement === "split") {
-    args.push("--split=right");
-    const anchor = process.env.REX_BLOCK;
-    if (anchor) args.push("-b", anchor);
+    const target = pickSplitTarget();
+    if (target) {
+      args.push(`--split=${target.direction}`, "-b", target.anchor);
+      bestFit = true;
+    } else {
+      // No candidate size readable: exactly the pre-best-fit command line.
+      args.push("--split=right");
+      const anchor = process.env.REX_BLOCK;
+      if (anchor) args.push("-b", anchor);
+    }
   }
   if (cwd) args.push("--cwd", cwd);
   args.push("--", "zsh");
-  return parseRunOutput(rexCli(args));
+  let output: string;
+  try {
+    output = rexCli(args);
+  } catch (err) {
+    if (!bestFit) throw err;
+    // The anchor can be closed by hand between the size probe and the run.
+    // Retry once with the fixed fallback anchor: the pi block cannot be
+    // closed while pi lives in it. A second failure propagates.
+    const anchor = process.env.REX_BLOCK;
+    if (!anchor) throw err;
+    const fallback = [
+      "run", "--label", name, "--focus=false", "--json",
+      "--split=right", "-b", anchor,
+    ];
+    if (cwd) fallback.push("--cwd", cwd);
+    fallback.push("--", "zsh");
+    output = rexCli(fallback);
+  }
+  const block = parseRunOutput(output);
+  if (placement === "split") ownedBlocks.add(block);
+  return block;
 }
 
 // ── Command input ──
@@ -191,6 +359,7 @@ export function paneBusy(surface: string): boolean {
  * the pane's process. Best-effort, like herdr's closeSurface.
  */
 export function closeSurface(surface: string): void {
+  ownedBlocks.delete(surface);
   try {
     rexCli(["block", "send-key", "-b", surface, "ctrl+c"]);
   } catch {}
@@ -393,4 +562,19 @@ export function settleAgentStateInBackground(
 
 export function cancelBackgroundAgentStates(): void {}
 
-export const __rexTest__ = { isBusyRexProcess, matchSentinel, parseRunOutput };
+export const __rexTest__ = {
+  isBusyRexProcess,
+  matchSentinel,
+  parseRunOutput,
+  parseBlockSize,
+  chooseRexSplit,
+  setRexCli: (fn: RexCli) => {
+    rexCli = fn;
+  },
+  resetRexCli: () => {
+    rexCli = defaultRexCli;
+  },
+  resetOwnedBlocks: () => {
+    ownedBlocks.clear();
+  },
+};
