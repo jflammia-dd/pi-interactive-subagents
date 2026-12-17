@@ -1,10 +1,10 @@
 import "./isolate-agent-dir.ts";
 import { it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, rmSync, utimesSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { __rexTest__, blockExists, createSurface, closeSurface } from "../pi-extension/subagents/rex.ts";
+import { __rexTest__, blockExists, createSurface, closeSurface, pollForExit } from "../pi-extension/subagents/rex.ts";
 import { __muxTest__ } from "../pi-extension/subagents/mux.ts";
 import { makeFakeRex } from "./fake-rex.ts";
 import { isValidMuxPaneId, readHumanWait, writeHumanWaitOwner, readHumanWaitOwner } from "../pi-extension/subagents/human-wait.ts";
@@ -744,6 +744,243 @@ it("a sidecar from a different host session does not validate", () => {
       assert.equal(readHumanWait(activityFile, "abc123", startedAt, Date.now()), null);
     });
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ── pollForExit liveness watchdog ──
+// A subagent whose pi is gone (the pane is back at an idle shell), whose
+// session file has stopped changing and that left no exit sentinel, .exit
+// sidecar or result file would otherwise hold its wait open until maxMs
+// (6 hours by default, forever on the reconcile watch). The watchdog ends
+// that wait with a synthetic error once the pane has been an idle shell for
+// the grace period and the session file is at least as old.
+
+const WD_BLOCK = "block:01a28100-0000-7000-8000-0000watchdog";
+
+/** A fake rex whose `process` reply for WD_BLOCK follows `state.busy`. */
+function watchdogRex(state: { busy: boolean; processCalls: number; reply?: () => string }) {
+  const fake = makeFakeRex([{ id: WD_BLOCK, childPid: 500, childName: "zsh", screen: "pi output\n$" }]);
+  setRexCli((args: string[], timeout?: number) => {
+    if (args[0] === "block" && args[1] === "call" && args[4] === "process" && args[3] === WD_BLOCK) {
+      state.processCalls++;
+      if (state.reply) return state.reply();
+      return JSON.stringify({
+        last_exit: null,
+        child: { pid: 500, name: "zsh" },
+        foreground: state.busy ? { pid: 999, name: "pi" } : { pid: 500, name: "zsh" },
+      });
+    }
+    return fake.cli(args, timeout);
+  });
+  return fake;
+}
+
+function oldSessionFile(dir: string, ageMs: number): string {
+  const sessionFile = join(dir, "child.jsonl");
+  writeFileSync(sessionFile, "{}\n");
+  const t = (Date.now() - ageMs) / 1000;
+  utimesSync(sessionFile, t, t);
+  return sessionFile;
+}
+
+it("the watchdog grace period defaults to 10 minutes", () => {
+  assert.equal(__rexTest__.DEFAULT_IDLE_GRACE_MS, 10 * 60 * 1000);
+});
+
+it("the watchdog message names durations in seconds under a minute and minutes above", () => {
+  const { durationText } = __rexTest__ as any;
+  assert.equal(durationText(40), "0 seconds");
+  assert.equal(durationText(1_000), "1 second");
+  assert.equal(durationText(45_000), "45 seconds");
+  assert.equal(durationText(60_000), "1 minute");
+  assert.equal(durationText(10 * 60_000 + 20_000), "10 minutes");
+});
+
+it("a pane busy at first and idle past the grace period ends the wait with a synthetic error", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rex-watchdog-"));
+  const state = { busy: true, processCalls: 0 };
+  watchdogRex(state);
+  try {
+    const sessionFile = oldSessionFile(dir, 60 * 60 * 1000);
+    let ticks = 0;
+    const started = Date.now();
+    const result = await pollForExit(WD_BLOCK, new AbortController().signal, {
+      interval: 5,
+      doneId: "wd1",
+      sessionFile,
+      maxMs: 20_000,
+      idleGraceMs: 60,
+      onTick() {
+        // pi runs for a few ticks, then exits without echoing the sentinel.
+        if (++ticks === 4) state.busy = false;
+      },
+    });
+    assert.equal(result.reason, "error");
+    assert.equal(result.exitCode, 1);
+    assert.match(String(result.errorMessage), /Subagent finished without persisting a result/);
+    assert.ok(ticks >= 4, "the pane was busy before it went idle");
+    assert.ok(Date.now() - started < 5_000, "the wait ended long before maxMs");
+  } finally {
+    resetRexCli();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("a missing session file and an idle pane past the grace period also end the wait", async () => {
+  // The launch command never ran: pi never started, so no session file.
+  const dir = mkdtempSync(join(tmpdir(), "rex-watchdog-"));
+  const state = { busy: false, processCalls: 0 };
+  watchdogRex(state);
+  try {
+    const result = await pollForExit(WD_BLOCK, new AbortController().signal, {
+      interval: 5, doneId: "wd2", sessionFile: join(dir, "never.jsonl"), maxMs: 20_000, idleGraceMs: 40,
+    });
+    assert.equal(result.reason, "error");
+    assert.match(String(result.errorMessage), /without persisting a result/);
+    assert.match(String(result.errorMessage), /no session file/);
+  } finally {
+    resetRexCli();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("an idle pane whose session file is still changing is not cut short", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rex-watchdog-"));
+  const state = { busy: false, processCalls: 0 };
+  watchdogRex(state);
+  try {
+    const sessionFile = oldSessionFile(dir, 60 * 60 * 1000);
+    const result = await pollForExit(WD_BLOCK, new AbortController().signal, {
+      interval: 5, doneId: "wd3", sessionFile, maxMs: 250, idleGraceMs: 40,
+      onTick() {
+        const now = Date.now() / 1000;
+        utimesSync(sessionFile, now, now);
+      },
+    });
+    assert.equal(result.reason, "timeout", "a fresh session file keeps the wait open");
+  } finally {
+    resetRexCli();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("an old session file and a pane idle for less than the grace period is not cut short", async () => {
+  // A resumed run: the session file is hours old and the shell is briefly
+  // idle before the typed pi command takes the foreground.
+  const dir = mkdtempSync(join(tmpdir(), "rex-watchdog-"));
+  const state = { busy: false, processCalls: 0 };
+  watchdogRex(state);
+  try {
+    const sessionFile = oldSessionFile(dir, 60 * 60 * 1000);
+    let ticks = 0;
+    const result = await pollForExit(WD_BLOCK, new AbortController().signal, {
+      interval: 5, doneId: "wd4", sessionFile, maxMs: 300, idleGraceMs: 150,
+      onTick() {
+        if (++ticks === 2) state.busy = true;
+      },
+    });
+    assert.equal(result.reason, "timeout", "a brief idle shell before pi starts is not a finished run");
+  } finally {
+    resetRexCli();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("the idle clock restarts when the pane goes busy again", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rex-watchdog-"));
+  const state = { busy: false, processCalls: 0 };
+  watchdogRex(state);
+  try {
+    const sessionFile = oldSessionFile(dir, 60 * 60 * 1000);
+    let ticks = 0;
+    // Idle, busy, idle, busy...: no single idle stretch reaches the grace.
+    const result = await pollForExit(WD_BLOCK, new AbortController().signal, {
+      interval: 5, doneId: "wd5", sessionFile, maxMs: 300, idleGraceMs: 100,
+      onTick() {
+        state.busy = ++ticks % 4 === 0;
+      },
+    });
+    assert.equal(result.reason, "timeout");
+  } finally {
+    resetRexCli();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("a pane that stays busy is never cut short by the watchdog", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rex-watchdog-"));
+  const state = { busy: true, processCalls: 0 };
+  watchdogRex(state);
+  try {
+    const sessionFile = oldSessionFile(dir, 60 * 60 * 1000);
+    const result = await pollForExit(WD_BLOCK, new AbortController().signal, {
+      interval: 5, doneId: "wd6", sessionFile, maxMs: 200, idleGraceMs: 20,
+    });
+    assert.equal(result.reason, "timeout");
+  } finally {
+    resetRexCli();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("an unreadable or partial process reply never trips the watchdog (fails closed)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rex-watchdog-"));
+  // No child name: isBusyRexProcess calls it idle, but the watchdog needs a
+  // confirmed idle shell before it ends a wait.
+  const state = {
+    busy: false,
+    processCalls: 0,
+    reply: () => JSON.stringify({ last_exit: null, child: { pid: 500 }, foreground: { pid: 500 } }),
+  };
+  watchdogRex(state);
+  try {
+    const sessionFile = oldSessionFile(dir, 60 * 60 * 1000);
+    const result = await pollForExit(WD_BLOCK, new AbortController().signal, {
+      interval: 5, doneId: "wd7", sessionFile, maxMs: 200, idleGraceMs: 20,
+    });
+    assert.equal(result.reason, "timeout");
+  } finally {
+    resetRexCli();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("an exit sentinel on screen still wins over the watchdog", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rex-watchdog-"));
+  const fake = makeFakeRex([
+    { id: WD_BLOCK, childPid: 500, childName: "zsh", screen: "done\n__SUBAGENT_DONE_wd8_0__\n$" },
+  ]);
+  setRexCli(fake.cli);
+  try {
+    const sessionFile = oldSessionFile(dir, 60 * 60 * 1000);
+    const result = await pollForExit(WD_BLOCK, new AbortController().signal, {
+      interval: 5, doneId: "wd8", sessionFile, maxMs: 2_000, idleGraceMs: 0,
+    });
+    assert.deepEqual(result, { reason: "sentinel", exitCode: 0 });
+  } finally {
+    resetRexCli();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("a result file that lands during the idle stretch wins over the watchdog", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rex-watchdog-"));
+  const state = { busy: false, processCalls: 0 };
+  watchdogRex(state);
+  try {
+    const sessionFile = oldSessionFile(dir, 60 * 60 * 1000);
+    const sentinelFile = join(dir, "claude.sentinel");
+    let ticks = 0;
+    const result = await pollForExit(WD_BLOCK, new AbortController().signal, {
+      interval: 5, doneId: "wd9", sessionFile, sentinelFile, maxMs: 2_000, idleGraceMs: 40,
+      onTick() {
+        if (++ticks === 3) writeFileSync(sentinelFile, "final message");
+      },
+    });
+    assert.deepEqual(result, { reason: "sentinel", exitCode: 0 });
+  } finally {
+    resetRexCli();
     rmSync(dir, { recursive: true, force: true });
   }
 });

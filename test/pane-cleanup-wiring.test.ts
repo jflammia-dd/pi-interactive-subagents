@@ -352,6 +352,53 @@ it("agent_end never closes a pane whose foreground is still busy", async () => {
   }
 });
 
+it("agent_end in an adopting parent closes a pane its predecessor dispatched mid-flight", async () => {
+  // Adopt cycle: the parent that dispatched the run is replaced mid-flight
+  // (a /reload, or pi resumed in another block, here a leftover subagent
+  // block), so the adopting process holds no running record or finished run
+  // id for the child's pane. Only the session registry links the two. The
+  // agent_end sweep must still close the child's pane once it settles, and
+  // must never close the block the adopting parent now lives in.
+  const ADOPTED_PI_BLOCK = "block:01a28100-0000-7000-8000-00000adopted";
+  const fx = setup([
+    { id: RUN_BLOCK, ...SHELL, screen: "child still working" },
+    { id: ADOPTED_PI_BLOCK, ...SHELL, screen: "pi --resume" },
+  ]);
+  try {
+    const busy = { on: true };
+    busyForegroundRex(fx, RUN_BLOCK, busy);
+    // The predecessor registered both: the child it dispatched, and an old
+    // finished subagent whose leftover block the parent was resumed into.
+    registerStale(fx, "worker", RUN_BLOCK);
+    registerStale(fx, "old-scout", ADOPTED_PI_BLOCK);
+
+    // Adoption: a new parent process in a different block, same rex server.
+    process.env.REX_BLOCK = ADOPTED_PI_BLOCK;
+    testApi.runningSubagents.clear();
+    testApi.finishedRunIds.delete(RUN_BLOCK);
+    const handlers = extensionHandlers();
+    const agentEnd = handlers.get("agent_end")!;
+    const ctx = { sessionManager: { getSessionDir: () => fx.dir, getSessionId: () => "parent" } };
+
+    // The adopting parent's first run ends while the child is still busy.
+    agentEnd({ messages: [] }, ctx);
+    await drainSweeps();
+    assert.equal(fx.fake.listed(RUN_BLOCK), true, "a mid-flight child is never closed");
+    assert.deepEqual(fx.fake.closeCalls(), [], "nothing is closed while the child runs");
+
+    // The child pi exits; the next agent_end in the adopting parent sweeps it.
+    busy.on = false;
+    agentEnd({ messages: [] }, ctx);
+    await drainSweeps();
+    assert.equal(fx.fake.listed(RUN_BLOCK), false, "the adopted child's settled pane is closed");
+    assert.ok(existsSync(join(fx.artifactDir, "pane-captures", "worker.txt")));
+    assert.equal(fx.fake.listed(ADOPTED_PI_BLOCK), true, "the adopting parent's own block is never closed");
+    assert.deepEqual(fx.fake.closeCalls(ADOPTED_PI_BLOCK), []);
+  } finally {
+    fx.done();
+  }
+});
+
 // Last: session_shutdown aborts the module-wide poll signal.
 it("session_shutdown sweeps stale blocks and never closes a run live at shutdown", async () => {
   const fx = setup([

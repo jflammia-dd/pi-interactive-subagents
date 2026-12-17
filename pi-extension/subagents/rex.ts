@@ -40,7 +40,7 @@
 // no-op here; the dispatcher (mux.ts) routes those to herdr only.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { interpretExitSidecar, sentinelEcho, sentinelPattern, shellEscape, type AgentReportState, type SurfacePlacement } from "./herdr.ts";
@@ -523,6 +523,39 @@ export interface PollResult {
 }
 
 /**
+ * How long a subagent's pane must sit at an idle shell, with its session file
+ * unchanged for at least as long, before pollForExit stops waiting for a
+ * result that is never coming. Long enough to cover a shell that has not yet
+ * handed the foreground to the typed pi command and a provider retry backoff
+ * (pi is the foreground during those, so the pane is busy anyway).
+ */
+const DEFAULT_IDLE_GRACE_MS = 10 * 60 * 1000;
+
+/** A short human duration: seconds under a minute, whole minutes above. */
+function durationText(ms: number): string {
+  if (ms < 60_000) {
+    const s = Math.max(0, Math.round(ms / 1000));
+    return `${s} second${s === 1 ? "" : "s"}`;
+  }
+  const m = Math.round(ms / 60_000);
+  return `${m} minute${m === 1 ? "" : "s"}`;
+}
+
+/**
+ * Age of the session file in ms, Infinity when it does not exist (pi never
+ * started, so nothing will ever write it) and null when it cannot be read for
+ * another reason. Null fails closed: the watchdog never fires on it.
+ */
+function sessionFileAgeMs(sessionFile: string | undefined, now: number): number | null {
+  if (!sessionFile) return Infinity;
+  try {
+    return now - statSync(sessionFile).mtimeMs;
+  } catch (err: any) {
+    return err?.code === "ENOENT" ? Infinity : null;
+  }
+}
+
+/**
  * Poll until the subagent exits. Same contract as herdr's pollForExit:
  * `.exit` sidecar first (error path), then the terminal sentinel for
  * clean-completion and crash detection.
@@ -531,6 +564,21 @@ export interface PollResult {
  * screen — but only after `rex block call process` says the shell is idle
  * (foreground === child), which keeps the per-tick cost one small JSON
  * call while the subagent runs instead of a full-screen capture.
+ *
+ * Liveness watchdog: a pi that died without echoing the sentinel (the screen
+ * was cleared, the launch command never ran, the shell lost the trailing
+ * `; echo`) leaves the pane at an idle shell with no result, and the wait
+ * would otherwise run to maxMs (6 hours, and forever on the reconcile
+ * watch). The wait ends with a synthetic error when ALL of these hold:
+ *   - the pane has been a confirmed idle shell (isIdleShellProcess, which
+ *     fails closed) on every tick for at least idleGraceMs of counted time;
+ *   - the session file is missing or its mtime is at least idleGraceMs old;
+ *   - no exit sentinel is on screen and no `.exit` sidecar or result
+ *     (sentinelFile) exists, all checked earlier on the same tick.
+ * The continuous idle stretch matters: a resumed run has an hours-old session
+ * file, and its shell is idle for a moment before the typed pi command takes
+ * the foreground. Idle time is counted with the same gap rule as elapsedMs,
+ * so a laptop sleep does not count toward the grace period.
  */
 export async function pollForExit(
   surface: string,
@@ -541,6 +589,8 @@ export async function pollForExit(
     sessionFile?: string;
     sentinelFile?: string;
     maxMs?: number;
+    /** Watchdog grace period; defaults to DEFAULT_IDLE_GRACE_MS. */
+    idleGraceMs?: number;
     onTick?: (elapsed: number) => void;
   },
 ): Promise<PollResult> {
@@ -548,7 +598,14 @@ export async function pollForExit(
   let elapsedMs = 0;
   const maxMs = options.maxMs ?? 6 * 60 * 60 * 1000;
   const maxTickGap = Math.max(30_000, 2 * options.interval);
+  const idleGraceMs =
+    typeof options.idleGraceMs === "number" && Number.isFinite(options.idleGraceMs) && options.idleGraceMs >= 0
+      ? options.idleGraceMs
+      : DEFAULT_IDLE_GRACE_MS;
   let goneAt: number | null = null;
+  // Counted time the pane has been a confirmed idle shell on every tick;
+  // null while it is not (busy, unreadable or gone).
+  let idleShellMs: number | null = null;
 
   for (;;) {
     if (signal.aborted) {
@@ -557,7 +614,8 @@ export async function pollForExit(
 
     const now = Date.now();
     const gap = now - lastTick;
-    if (gap > 0 && gap <= maxTickGap) elapsedMs += gap;
+    const countedGap = gap > 0 && gap <= maxTickGap ? gap : 0;
+    elapsedMs += countedGap;
     lastTick = now;
 
     // Fast path: .exit sidecar (written by the error path in subagent-done.ts)
@@ -583,14 +641,39 @@ export async function pollForExit(
 
     // Terminal sentinel: only worth reading the screen once the shell is idle.
     let idle: boolean | null = null;
+    let processInfo: any = undefined;
     try {
-      idle = !isBusyRexProcess(JSON.parse(rexCli(["block", "call", "-b", surface, "process"])));
+      processInfo = JSON.parse(rexCli(["block", "call", "-b", surface, "process"]));
+      idle = !isBusyRexProcess(processInfo);
     } catch {
       idle = null;
     }
     if (idle === true) {
       const hit = matchSentinel(readScreen(surface, 200), options.doneId);
       if (hit) return { reason: "sentinel", exitCode: hit.exitCode };
+    }
+
+    // Liveness watchdog (see the function comment). Every result source was
+    // checked above on this tick, so reaching here means none exists.
+    if (idle === true && isIdleShellProcess(processInfo)) {
+      idleShellMs = idleShellMs === null ? 0 : idleShellMs + countedGap;
+      if (idleShellMs >= idleGraceMs) {
+        const age = sessionFileAgeMs(options.sessionFile, Date.now());
+        if (age !== null && age >= idleGraceMs) {
+          const sessionNote = age === Infinity
+            ? "there is no session file"
+            : `its session file has not changed for ${durationText(age)}`;
+          return {
+            reason: "error",
+            exitCode: 1,
+            errorMessage:
+              `Subagent finished without persisting a result: its pane has been an idle shell for ` +
+              `${durationText(idleShellMs)} with no exit sentinel, .exit sidecar or result file, and ${sessionNote}.`,
+          };
+        }
+      }
+    } else {
+      idleShellMs = null;
     }
 
     // The block is gone: the user closed it, or rex reaped it. Not
@@ -687,6 +770,8 @@ export function settleAgentStateInBackground(
 export function cancelBackgroundAgentStates(): void {}
 
 export const __rexTest__ = {
+  DEFAULT_IDLE_GRACE_MS,
+  durationText,
   isBusyRexProcess,
   matchSentinel,
   parseRunOutput,
