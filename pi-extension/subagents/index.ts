@@ -4103,6 +4103,13 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         );
 
         const launched: Array<{ key: string; name: string; agent: string; searchRootsDropped?: string[] }> = [];
+        // Every run this batch launched, so a mid-batch failure can clean up
+        // exactly the panes this batch opened. Only a pane WE opened is ours
+        // to close (the ownership rule at the createSurface call), and every
+        // entry here came from this batch's own launchSubagent call.
+        const batchRuns: Array<{ key: string; running: RunningSubagent }> = [];
+        // The first task whose launch threw, when a mid-batch failure happened.
+        let batchFailure: { key: string; name: string; agent: string; error: string } | null = null;
 
         // Tool loadouts for the auto-worktree decision: a task whose agent can
         // write files is isolated from its siblings by default.
@@ -4136,6 +4143,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
               ctx,
               { worktree: taskWorktree },
             );
+            // Track the run the moment it exists, so a throw in registerName
+            // or watcher setup still cleans up its pane.
+            batchRuns.push({ key: t.key, running });
 
             registerName(parentArtifactDir, running.name, registryEntryFor(running));
 
@@ -4193,9 +4203,136 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
             launched.push({ key: t.key, name: uniqueName, agent: t.agent,
               ...(running.searchRootsDropped ? { searchRootsDropped: running.searchRootsDropped } : {}) });
+          } catch (err: any) {
+            // A mid-batch launch failure puts the batch in an unknown state.
+            // Stop launching, then (below) close the panes this batch opened
+            // and report, so nothing is left running unreported.
+            batchFailure = { key: t.key, name: uniqueName, agent: t.agent, error: err?.message ?? String(err) };
+            break;
           } finally {
             reservedNames.delete(uniqueName);
           }
+        }
+
+        if (batchFailure) {
+          // Clean up exactly what this batch opened: abort each watcher so it
+          // stops without delivering; the cleanup below retires the run. Then
+          // close the pane and finish the worktree ourselves (closeSurface is
+          // idempotent, so the watcher's own close of an already-gone pane is
+          // a no-op). Panes from earlier batches and other sessions are never
+          // touched: they are not in batchRuns.
+          const cleaned: Array<{ key: string; name: string; surface: string; worktreeBranch?: string }> = [];
+          const cleanupFailed: Array<{
+            key: string;
+            name: string;
+            surface: string;
+            error: string;
+            closeFailed: boolean;
+            worktreeFailed: boolean;
+            worktreePath?: string;
+          }> = [];
+          // One worktree note per cleaned run, so the orchestrator learns
+          // where each run's partial work landed: the branch must travel in
+          // the text, which reaches the model, not only in details.
+          const worktreeNotes: string[] = [];
+          for (const { key, running } of batchRuns) {
+            try {
+              running.abortController?.abort();
+              finishHerdrAgentState(running);
+              const closed = await closeSurface(running.surface);
+              // Collect the worktree outcome instead of dropping it. A null
+              // outcome for a run with a worktreePath means the finish
+              // failed and the worktree is still on disk: that must be
+              // reported as a cleanup failure, never swallowed.
+              const worktree = running.worktreePath ? finishWorktree(running.worktreePath) : null;
+              // A null outcome alone is ambiguous: finishWorktree returns it
+              // both for a failed finish and for a worktree that is already
+              // gone (the watcher's inner catch finishes it in the crash
+              // window). Only a directory still on disk is stranded work;
+              // an already-finished worktree must not be misreported.
+              const worktreeFailed =
+                running.worktreePath !== undefined && worktree === null && existsSync(running.worktreePath);
+              const closeFailed = !closed.closed;
+              retireRun(running);
+              if (!closeFailed && !worktreeFailed) {
+                cleaned.push({
+                  key,
+                  name: running.name,
+                  surface: running.surface,
+                  ...(worktree ? { worktreeBranch: worktree.branch } : {}),
+                });
+                if (worktree) worktreeNotes.push(`${key}: ${worktreeNote(worktree)}`);
+              } else {
+                const errors: string[] = [];
+                if (closeFailed) errors.push(closed.error ?? "close not confirmed");
+                if (worktreeFailed) errors.push(`worktree cleanup failed: ${running.worktreePath} left on disk`);
+                // closeFailed and worktreeFailed are separate flags so a
+                // run with both failures is reported under both headings:
+                // the panes sentence (and its backstop-sweep mention) must
+                // fire for a refused close even when the run also had a
+                // worktree.
+                cleanupFailed.push({
+                  key,
+                  name: running.name,
+                  surface: running.surface,
+                  error: errors.join("; "),
+                  closeFailed,
+                  worktreeFailed,
+                  ...(worktreeFailed ? { worktreePath: running.worktreePath } : {}),
+                });
+              }
+            } catch (cleanupErr: any) {
+              cleanupFailed.push({
+                key,
+                name: running.name,
+                surface: running.surface,
+                error: cleanupErr?.message ?? String(cleanupErr),
+                // The failing step is unknown here, so report under the
+                // panes heading: the backstop sweep is the catch-all.
+                closeFailed: true,
+                worktreeFailed: false,
+              });
+            }
+          }
+          // Backstop sweep for anything the direct closes left behind.
+          void sweepPanesFor(parentArtifactDir);
+
+          // `launched` counts only fully-launched tasks (its push sits after
+          // watcher setup), while the cleanup above covers every pane in
+          // batchRuns; the wording says "fully launched" so the two lists can
+          // never contradict each other.
+          const launchedList = launched.map((l) => `${l.key}: ${l.name}`).join(", ") || "none";
+          const cleanedList =
+            cleaned.map((c) => `${c.key} (${c.surface})`).join(", ") || "none";
+          const closeFailedList =
+            cleanupFailed.filter((c) => c.closeFailed).map((c) => `${c.key} (${c.surface}): ${c.error}`).join("; ") || "none";
+          const worktreeFailedList =
+            cleanupFailed.filter((c) => c.worktreeFailed).map((c) => `${c.key}: ${c.error}`).join("; ") || "none";
+          const text =
+            `Parallel batch failed at task "${batchFailure.key}" (${batchFailure.agent}): ${batchFailure.error}. ` +
+            `Fully launched before the failure: ${launchedList}. ` +
+            `Panes cleaned up: ${cleanedList}.` +
+            (worktreeNotes.length > 0 ? ` Worktrees: ${worktreeNotes.join(" ")}` : "") +
+            (cleanupFailed.some((c) => c.closeFailed)
+              ? ` Panes that could NOT be closed: ${closeFailedList}; a backstop sweep was queued, check them before re-dispatching.`
+              : "") +
+            (cleanupFailed.some((c) => c.worktreeFailed)
+              ? ` Worktrees that could NOT be finished: ${worktreeFailedList}; their directories are still on disk, check them for uncommitted work before re-dispatching.`
+              : "") +
+            (cleanupFailed.length === 0
+              ? " Nothing from this batch is left running; re-dispatch the entire batch when ready."
+              : "");
+          return {
+            content: [{ type: "text" as const, text }],
+            details: {
+              error: `task ${batchFailure.key}: ${batchFailure.error}`,
+              status: "batch-failed",
+              launched,
+              failed: batchFailure,
+              cleaned,
+              cleanupFailed,
+            },
+          };
         }
 
         const namesList = launched.map((l) => `${l.key}: ${l.name}`).join(", ");
@@ -4214,6 +4351,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         };
       },
 
+      // Result-neutral on purpose: a width-blocked or failed batch never
+      // spawned anything, so the call line must not claim it did. The
+      // launched names render in renderResult once the tool returns.
       renderCall(args, theme) {
         const tasks = (args as Record<string, unknown>)?.tasks as Array<Record<string, unknown>> | undefined;
         const count = Array.isArray(tasks) ? tasks.length : 0;
@@ -4221,7 +4361,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           theme.fg("accent", "⟳") +
             " " +
             theme.fg("toolTitle", theme.bold(`Parallel (${count})`)) +
-            theme.fg("dim", " — spawned"),
+            theme.fg("dim", " — dispatching"),
           0,
           0,
         );
@@ -4229,6 +4369,12 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
       renderResult(result, _opts, theme) {
         const details = result.details as any;
+        // A mid-batch failure renders its report, not the launched list:
+        // the list alone would read as success.
+        if (details?.status === "batch-failed") {
+          const text = typeof result.content[0]?.text === "string" ? result.content[0].text : "";
+          return new Text(theme.fg("error", text), 0, 0);
+        }
         const launched = details?.launched as Array<{ key: string; name: string }> | undefined;
         if (!launched || launched.length === 0) {
           const text = typeof result.content[0]?.text === "string" ? result.content[0].text : "";
