@@ -4792,11 +4792,13 @@ describe("per-dispatch maxMs bounds the watcher", () => {
   }
 
   it("an explicit params.maxMs bounds the watch instead of the six-hour default", async () => {
-    // With a vanished pane, pollForExit's pane-gone path reports at ~2s. The
-    // assertion that the watch TERMINATES at test scale is the point: a
-    // dropped param would fall back to the six-hour default and hang until
-    // the test runner's own timeout fires.
-    const running = fakeRunning({ maxMs: 50 });
+    // resolveDispatchMaxMs ignores sub-1000 values, so a maxMs of 50 here would
+    // silently fall back to the six-hour default. That watch can only end at
+    // test scale through the pane-gone path, which needs a reachable herdr
+    // server; without one it hangs until the runner's own cap. A valid
+    // explicit bound ends the watch through the timeout path with no herdr
+    // server at all, which is what makes this test herdr-independent.
+    const running = fakeRunning({ maxMs: 1000 });
     const started = Date.now();
     try {
       const result = await testApi.watchSubagent(running, new AbortController().signal);
