@@ -1182,7 +1182,10 @@ export function sentinelPattern(id: string): string {
  * match — herdr restarting shouldn't make the watch go deaf. A pane that has
  * gone away errors immediately and would re-arm forever (one `herdr` fork per
  * second for the rest of the session), so that case calls `onGone` instead and
- * stops: the caller decides whether the agent really finished.
+ * stops: the caller decides whether the agent really finished. A herdr that
+ * cannot be reached at all also re-arms, but with exponential backoff: a dead
+ * server must not be forked once per second either (worst on the unbounded
+ * reconcile watch).
  */
 /**
  * Did `pane wait-output` fail because the pane is gone, rather than because
@@ -1196,12 +1199,51 @@ function isPaneGoneError(stderr: unknown, error: unknown): boolean {
   return /pane_not_found|pane .* not found/i.test(String(stderr ?? "") + String(error ?? ""));
 }
 
+/**
+ * Did `pane wait-output` fail because herdr could not be reached at all,
+ * rather than because it answered with an error of its own?
+ *
+ * A down server, a missing binary or a dead socket fails every call the same
+ * way until it comes back, so the flat 1 s re-arm would fork a `herdr` process
+ * per second for the rest of the watch. Those failures back off instead.
+ * The patterns are the spellings a real no-contact failure actually takes,
+ * and each is empirical: herdr wraps its own down-server state as the
+ * server_not_running error code, a missing binary surfaces as ENOENT in the
+ * execFile error, and a refused socket surfaces as connect ECONNREFUSED
+ * because Node embeds the errno name in the error message. The bare phrase
+ * "connection refused" is deliberately NOT matched: it is libc strerror
+ * text (the string table every binary embeds), which neither Node nor herdr
+ * prints as a standalone failure message, and it is the canonical
+ * retryable-hiccup string in the abort-listener test, which re-arms it at
+ * the flat 1 s. Note `server_not_running` must NEVER be classified as
+ * pane-gone: `onGone` makes the caller close the pane and finish the
+ * worktree of a possibly live agent, and a herdr restart with persistent
+ * sessions can bring the pane back. Backoff, not pane-gone. Split out so
+ * the classifier can be tested without a live server.
+ */
+function isNoContactError(stderr: unknown, error: unknown): boolean {
+  return /server_not_running|ENOENT|ECONNREFUSED/i
+    .test(String(stderr ?? "") + String(error ?? ""));
+}
+
+/**
+ * Re-arm delay after `noContactAttempts` consecutive failures to reach herdr:
+ * doubling from the flat 1 s up to one minute, so a permanently down server
+ * costs one fork per minute instead of one per second. Any contact with an
+ * answering herdr resets the streak, so the schedule is only walked during a
+ * genuine outage.
+ */
+function sentinelRetryDelayMs(noContactAttempts: number): number {
+  return Math.min(1000 * 2 ** noContactAttempts, 60_000);
+}
+
 function watchForSentinel(
   surface: string,
   id: string,
   signal: AbortSignal,
   onExit: (exitCode: number) => void,
   onGone: () => void,
+  noContactAttempts = 0,
 ): void {
   if (signal.aborted) return;
 
@@ -1232,11 +1274,16 @@ function watchForSentinel(
         return;
       }
       // No match: herdr may have restarted. Wait a beat so nothing spins, then
-      // look again.
+      // look again. If herdr could not even be reached, back off exponentially
+      // so a dead server is not forked once per second for the rest of the
+      // watch. Any answering herdr (clean no-match or ordinary hiccup) resets
+      // the streak to the flat 1 s.
+      const noContact = isNoContactError(stderr, error);
+      const nextAttempts = noContact ? noContactAttempts + 1 : 0;
       const retry = setTimeout(() => {
         signal.removeEventListener("abort", cancelRetry);
-        watchForSentinel(surface, id, signal, onExit, onGone);
-      }, 1000);
+        watchForSentinel(surface, id, signal, onExit, onGone, nextAttempts);
+      }, noContact ? sentinelRetryDelayMs(noContactAttempts) : 1000);
       function cancelRetry() {
         clearTimeout(retry);
       }
@@ -1292,6 +1339,9 @@ export const __herdrApiTest__ = {
   herdrApi,
   isBusyProcessInfo,
   isPaneGoneError,
+  isNoContactError,
+  sentinelRetryDelayMs,
+  watchForSentinel,
   rebalanceSurfaces,
   rebalanceInFlight,
   rebalanceRerun,
