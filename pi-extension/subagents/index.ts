@@ -3238,6 +3238,31 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     return sweepPanesFor(shutdownArtifactDir, runningSurfaces).then(() => undefined);
   });
 
+  // Backstop sweep at agent_end. The delivery-time sweep often runs while
+  // the subagent's pi is still exiting, so its foreground is not yet the
+  // idle shell and the sweep's idle gate skips the pane; a parent that
+  // never shuts down would leave it open forever. agent_end fires when
+  // this session's low-level run ends (docs/extensions.md, section
+  // "agent_start / agent_end / agent_before_settle / agent_settled"), which
+  // is after the delivered result was consumed, by which time the child
+  // pane has usually settled to an idle shell. Same artifact-dir resolution
+  // and serialized sweep chain as session_shutdown, fail-open.
+  //
+  // The sweep is queued, not awaited: agent_end handlers ARE awaited by
+  // the session runtime (installed dist source,
+  // dist/core/agent-session.js:979-980 awaits _extensionRunner.emit for
+  // agent_end), so returning the sweep promise would stall the parent's
+  // run boundary on every rex round trip. `void` queues it on the pane-sweep
+  // chain exactly like the delivery-time trigger in watchSubagentResults.
+  pi.on("agent_end", (_event, ctx) => {
+    let endArtifactDir: string | undefined;
+    try {
+      const sm = (ctx as any)?.sessionManager;
+      if (sm) endArtifactDir = getArtifactDir(sm.getSessionDir(), sm.getSessionId());
+    } catch {}
+    void sweepPanesFor(endArtifactDir);
+  });
+
   // ── available-agents roster section ──
   // The model otherwise learns which agents exist only from hand-written
   // AGENTS.md lines, which go stale. Render the live roster into a structured
